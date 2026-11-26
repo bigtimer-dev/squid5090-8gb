@@ -179,6 +179,12 @@ typedef struct {
     float sv[HIDDEN / 64][16];
 } XQ;
 
+// Compact activation quantization for mode MULTI (i16 only, INTER=1152, no lo16: 3.4 KB vs 11.5 KB -> 3.3x smaller in L2).
+typedef struct {
+    int16_t q16[INTER];
+    float sv[INTER / 64][16];
+} AQ;
+
 // Quantize one 16-block of x (x16[0..15] = x[16b .. 16b+15]) into xq.
 static inline void quant_block(XQ* xq, int b, const float* x16) {
     float m = 0.f;
@@ -215,7 +221,27 @@ static void quant_x(const float* x, int K, XQ* xq) {
 // frexpf), power-of-two scales built from exponent bits, vcvtps2dq rounds to nearest even like lrintf under the
 // default MXCSR, the same clamp, the same exact residual. glibc lrintf/frexpf/ldexpf calls were ~13 us per visit.
 static int g_quant_scalar = 0;
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) static inline void quant_block_v(XQ* xq, int b, __m512 x) {
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) static inline void quant_block_v_i16(
+    int16_t* q16, float (*sv_out)[16], int b, __m512 x) {
+    const float m = _mm512_reduce_max_ps(_mm512_abs_ps(x));
+    int e = 0;
+    if (m > 0.f) e = (int)_mm_cvtss_f32(_mm_getexp_ss(_mm_setzero_ps(), _mm_set_ss(m)));
+    uint32_t fb = (uint32_t)(127 + 14 - e) << 23, svb = (uint32_t)(127 + e + 105) << 23;
+    float f, sv;
+    memcpy(&f, &fb, 4);
+    memcpy(&sv, &svb, 4);
+    const __m512 xf = _mm512_mul_ps(x, _mm512_set1_ps(f));
+    __m512i v = _mm512_cvtps_epi32(xf);
+    v = _mm512_max_epi32(_mm512_min_epi32(v, _mm512_set1_epi32(32767)), _mm512_set1_epi32(-32767));
+    const __m256i deint = _mm256_setr_epi16(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    const __m256i vq = _mm256_permutexvar_epi16(deint, _mm512_cvtepi32_epi16(v));
+    const int q = b >> 2, o = 64 * q + 8 * (b & 3);
+    _mm_storeu_si128((__m128i*)(q16 + o), _mm256_castsi256_si128(vq));
+    _mm_storeu_si128((__m128i*)(q16 + o + 32), _mm256_extracti128_si256(vq, 1));
+    _mm_storeu_ps(&sv_out[q][4 * (b & 3)], _mm_set1_ps(sv));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) static inline void quant_block_v_x2(XQ* xq, int b, __m512 x) {
     const float m = _mm512_reduce_max_ps(_mm512_abs_ps(x));
     int e = 0;
     if (m > 0.f) e = (int)_mm_cvtss_f32(_mm_getexp_ss(_mm_setzero_ps(), _mm_set_ss(m)));
@@ -240,8 +266,12 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) static inline void
 }
 
 // x as fp16 (the shared buffer) -> quantized input, vectorized.
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,f16c"))) static void quant_x_f16(const uint16_t* xh, int K, XQ* xq) {
-    for (int b = 0; b < K / 16; ++b) quant_block_v(xq, b, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(xh + 16 * b))));
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,f16c"))) static void quant_x_f16_k(const uint16_t* xh, int K, XQ* xq, int need_lo) {
+    if (need_lo) {
+        for (int b = 0; b < K / 16; ++b) quant_block_v_x2(xq, b, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(xh + 16 * b))));
+    } else {
+        for (int b = 0; b < K / 16; ++b) quant_block_v_i16(xq->q16, xq->sv, b, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(xh + 16 * b))));
+    }
 }
 
 // Software prefetch of the weight stream (SQUID_CPU_MOE_PF=<row pairs ahead>, 0 = off; SQUID_CPU_MOE_PF_HINT=
@@ -365,8 +395,8 @@ AVX512_I16_TARGET static inline void rows2_dot_i16x2(
 // every output is bit-identical to a rows2_dot_i16 call with that input. M is a compile-time constant per call site.
 #define MT_MAX CPU_MOE_MT_MAX
 AVX512_I16_TARGET __attribute__((always_inline)) static inline void rows2_dot_i16_m(
-    const uint8_t* c0, const uint8_t* s0, const uint8_t* c1, const uint8_t* s1, const XQ* const* xq, const int M,
-    int K, float* out0, float* out1) {
+    const uint8_t* c0, const uint8_t* s0, const uint8_t* c1, const uint8_t* s1,
+    const int16_t* const* q16s, const float* const* svs, const int M, int K, float* out0, float* out1) {
     const __m512i tbl = _mm512_loadu_si512((const void*)k_e2m1_x2_s16);
     const __m512i sidx_a = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
     const __m512i sidx_b = _mm512_set_epi32(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4);
@@ -386,9 +416,9 @@ AVX512_I16_TARGET __attribute__((always_inline)) static inline void rows2_dot_i1
         const __m512 e0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_maskz_permutexvar_epi8(m4, SIDX, sb0), 20)); \
         const __m512 e1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_maskz_permutexvar_epi8(m4, SIDX, sb1), 20)); \
         for (int j = 0; j < M; ++j) {                                                                              \
-            const __m512i xe = _mm512_loadu_si512((const void*)(xq[j]->q16 + 64 * (QQ)));                          \
-            const __m512i xo = _mm512_loadu_si512((const void*)(xq[j]->q16 + 64 * (QQ) + 32));                     \
-            const __m512 sv = _mm512_loadu_ps(xq[j]->sv[QQ]);                                                      \
+            const __m512i xe = _mm512_loadu_si512((const void*)(q16s[j] + 64 * (QQ)));                             \
+            const __m512i xo = _mm512_loadu_si512((const void*)(q16s[j] + 64 * (QQ) + 32));                        \
+            const __m512 sv = _mm512_loadu_ps(svs[j] + 16 * (QQ));                                                 \
             const __m512i d0 = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(_mm512_setzero_si512(), we0, xe), wo0, xo); \
             const __m512i d1 = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(_mm512_setzero_si512(), we1, xe), wo1, xo); \
             acc0[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_mul_ps(e0, sv), acc0[j]);                     \
@@ -405,17 +435,51 @@ AVX512_I16_TARGET __attribute__((always_inline)) static inline void rows2_dot_i1
     }
 }
 
+// Single-row multi-token dot for M >= 5: keeps all M accumulators in ZMM registers (no stack spills!) while
+// preserving bit-identical per-lane arithmetic to rows2_dot_i16_m.
+AVX512_I16_TARGET __attribute__((always_inline)) static inline void row1_dot_i16_m(
+    const uint8_t* c0, const uint8_t* s0, const int16_t* const* q16s, const float* const* svs,
+    const int M, int K, float* out0) {
+    const __m512i tbl = _mm512_loadu_si512((const void*)k_e2m1_x2_s16);
+    const __m512i sidx_a = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
+    const __m512i sidx_b = _mm512_set_epi32(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4);
+    const __mmask64 m4 = 0x1111111111111111ull;
+    __m512 acc0[MT_MAX];
+    for (int j = 0; j < M; ++j) acc0[j] = _mm512_setzero_ps();
+    const int ng = K / 64;
+    for (int q = 0; q < ng; q += 2) {
+        const __m512i sb0 = _mm512_castsi128_si512(_mm_loadl_epi64((const __m128i*)(s0 + 4 * q)));
+#define GROUP1M(QQ, SIDX)                                                                                          \
+    {                                                                                                              \
+        const __m512i cw0 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(c0 + 32 * (QQ))));            \
+        const __m512i we0 = _mm512_permutexvar_epi16(cw0, tbl), wo0 = _mm512_permutexvar_epi16(_mm512_srli_epi16(cw0, 4), tbl); \
+        const __m512 e0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_maskz_permutexvar_epi8(m4, SIDX, sb0), 20)); \
+        for (int j = 0; j < M; ++j) {                                                                              \
+            const __m512i xe = _mm512_loadu_si512((const void*)(q16s[j] + 64 * (QQ)));                             \
+            const __m512i xo = _mm512_loadu_si512((const void*)(q16s[j] + 64 * (QQ) + 32));                        \
+            const __m512 sv = _mm512_loadu_ps(svs[j] + 16 * (QQ));                                                 \
+            const __m512i d0 = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(_mm512_setzero_si512(), we0, xe), wo0, xo); \
+            acc0[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_mul_ps(e0, sv), acc0[j]);                     \
+        }                                                                                                          \
+    }
+        GROUP1M(q, sidx_a)
+        GROUP1M(q + 1, sidx_b)
+#undef GROUP1M
+    }
+    for (int j = 0; j < M; ++j) out0[j] = _mm512_reduce_add_ps(acc0[j]);
+}
+
 AVX512_I16_TARGET static void dot_m(const uint8_t* c0, const uint8_t* s0, const uint8_t* c1, const uint8_t* s1,
-                                    const XQ* const* xq, int M, int K, float* out0, float* out1) {
+                                    const int16_t* const* q16s, const float* const* svs, int M, int K, float* out0, float* out1) {
     switch (M) {
-        case 1: rows2_dot_i16_m(c0, s0, c1, s1, xq, 1, K, out0, out1); break;
-        case 2: rows2_dot_i16_m(c0, s0, c1, s1, xq, 2, K, out0, out1); break;
-        case 3: rows2_dot_i16_m(c0, s0, c1, s1, xq, 3, K, out0, out1); break;
-        case 4: rows2_dot_i16_m(c0, s0, c1, s1, xq, 4, K, out0, out1); break;
-        case 5: rows2_dot_i16_m(c0, s0, c1, s1, xq, 5, K, out0, out1); break;
-        case 6: rows2_dot_i16_m(c0, s0, c1, s1, xq, 6, K, out0, out1); break;
-        case 7: rows2_dot_i16_m(c0, s0, c1, s1, xq, 7, K, out0, out1); break;
-        default: rows2_dot_i16_m(c0, s0, c1, s1, xq, 8, K, out0, out1); break;
+        case 1: rows2_dot_i16_m(c0, s0, c1, s1, q16s, svs, 1, K, out0, out1); break;
+        case 2: rows2_dot_i16_m(c0, s0, c1, s1, q16s, svs, 2, K, out0, out1); break;
+        case 3: rows2_dot_i16_m(c0, s0, c1, s1, q16s, svs, 3, K, out0, out1); break;
+        case 4: rows2_dot_i16_m(c0, s0, c1, s1, q16s, svs, 4, K, out0, out1); break;
+        case 5: row1_dot_i16_m(c0, s0, q16s, svs, 5, K, out0); row1_dot_i16_m(c1, s1, q16s, svs, 5, K, out1); break;
+        case 6: row1_dot_i16_m(c0, s0, q16s, svs, 6, K, out0); row1_dot_i16_m(c1, s1, q16s, svs, 6, K, out1); break;
+        case 7: row1_dot_i16_m(c0, s0, q16s, svs, 7, K, out0); row1_dot_i16_m(c1, s1, q16s, svs, 7, K, out1); break;
+        default: row1_dot_i16_m(c0, s0, q16s, svs, 8, K, out0); row1_dot_i16_m(c1, s1, q16s, svs, 8, K, out1); break;
     }
 }
 
@@ -529,7 +593,8 @@ static void phase_up(const LayerBanks* lb, VisitState* vs, int b0, int b1) {
         }
         if (KERNEL_IS_INT(g_kernel)) {
             if (g_quant_scalar) quant_block(&vs->aq[k], i0 / 16, a16);
-            else quant_block_v(&vs->aq[k], i0 / 16, _mm512_loadu_ps(a16));
+            else if (g_kernel == KERNEL_I16X2) quant_block_v_x2(&vs->aq[k], i0 / 16, _mm512_loadu_ps(a16));
+            else quant_block_v_i16(vs->aq[k].q16, vs->aq[k].sv, i0 / 16, _mm512_loadu_ps(a16));
         }
         else for (int t = 0; t < 16; ++t) store_act(vs, k, i0 + t, a16[t]);
     }
@@ -634,12 +699,30 @@ typedef struct {
     int ids[MT_MAX][TOPK];
     float wts[MT_MAX][TOPK];
     XQ xq[MT_MAX];                 // MoE input per token
-    XQ aq[MT_MAX][TOPK];           // activations per (token, slot)
+    AQ aq[MT_MAX][TOPK];           // compact activations per (token, slot) (i16 only)
     float* y[MT_MAX];              // result per token
 } MultiState;
 static MultiState g_mt;
 static int g_mt_on = 0;            // the current request is a MULTI one on the shared-expert path
 static int g_mt_seq = 0;           // SQUID_CPU_MOE_MULTI=seq: MULTI requests run token by token (no expert sharing)
+
+static inline void quant_block_aq(AQ* aq, int b, const float* x16) {
+    float m = 0.f;
+    for (int i = 0; i < 16; ++i) m = fmaxf(m, fabsf(x16[i]));
+    int e = 0;
+    if (m > 0.f) { int E; frexpf(m, &E); e = E - 1; }
+    const float f = ldexpf(1.0f, 14 - e);
+    const int q = b >> 2;
+    for (int i = 0; i < 16; ++i) {
+        const int k = 16 * b + i;
+        long v = lrintf(x16[i] * f);
+        if (v > 32767) v = 32767;
+        if (v < -32767) v = -32767;
+        aq->q16[64 * q + ((k & 1) ? 32 : 0) + ((k & 63) >> 1)] = (int16_t)v;
+    }
+    const float sv = ldexpf(1.0f, e + 105);
+    for (int l = 4 * (b & 3); l < 4 * (b & 3) + 4; ++l) aq->sv[q][l] = sv;
+}
 
 AVX512_I16_TARGET static void phase_up_multi(const LayerBanks* lb, int b0, int b1) {
     const size_t row_cb = HIDDEN / 2, row_sb = HIDDEN / 16;
@@ -648,15 +731,20 @@ AVX512_I16_TARGET static void phase_up_multi(const LayerBanks* lb, int b0, int b
         const int d = blk / nb, i0 = (blk % nb) * 16;
         const int e = g_mt.de[d], M = g_mt.nu[d];
         const float es = lb->es13[e];
-        const XQ* xs[MT_MAX];
-        for (int u = 0; u < M; ++u) xs[u] = &g_mt.xq[g_mt.ut[d][u]];
+        const int16_t* q16s[MT_MAX];
+        const float* svs[MT_MAX];
+        for (int u = 0; u < M; ++u) {
+            const XQ* xq = &g_mt.xq[g_mt.ut[d][u]];
+            q16s[u] = xq->q16;
+            svs[u] = &xq->sv[0][0];
+        }
         float a16[MT_MAX][16];
         for (int t = 0; t < 16; ++t) {
             const size_t r0 = 2 * (size_t)(i0 + t);
             const uint8_t* c0 = lb->xp[e][0] + r0 * row_cb;
             const uint8_t* s0 = lb->xp[e][1] + r0 * row_sb;
             float g[MT_MAX], v[MT_MAX];
-            dot_m(c0, s0, c0 + row_cb, s0 + row_sb, xs, M, HIDDEN, g, v);
+            dot_m(c0, s0, c0 + row_cb, s0 + row_sb, q16s, svs, M, HIDDEN, g, v);
             for (int u = 0; u < M; ++u) {
                 const float gg = g[u] * es, uu = v[u] * es;
                 const float a = (softcap(gg, GATE_CAP) * sigmoidf_(gg)) * softcap(uu, UP_CAP);
@@ -664,9 +752,9 @@ AVX512_I16_TARGET static void phase_up_multi(const LayerBanks* lb, int b0, int b
             }
         }
         for (int u = 0; u < M; ++u) {
-            XQ* aq = &g_mt.aq[g_mt.ut[d][u]][g_mt.uk[d][u]];
-            if (g_quant_scalar) quant_block(aq, i0 / 16, a16[u]);
-            else quant_block_v(aq, i0 / 16, _mm512_loadu_ps(a16[u]));
+            AQ* aq = &g_mt.aq[g_mt.ut[d][u]][g_mt.uk[d][u]];
+            if (g_quant_scalar) quant_block_aq(aq, i0 / 16, a16[u]);
+            else quant_block_v_i16(aq->q16, aq->sv, i0 / 16, _mm512_loadu_ps(a16[u]));
         }
     }
 }
@@ -679,13 +767,18 @@ AVX512_I16_TARGET static void phase_down_multi(const LayerBanks* lb, int r0, int
         const int re = rc + RC < r1 ? rc + RC : r1;  // r0, r1 even: every step is a full row pair
         for (int d = 0; d < g_mt.nd; ++d) {
             const int e = g_mt.de[d], M = g_mt.nu[d];
-            const XQ* xs[MT_MAX];
-            for (int u = 0; u < M; ++u) xs[u] = &g_mt.aq[g_mt.ut[d][u]][g_mt.uk[d][u]];
+            const int16_t* q16s[MT_MAX];
+            const float* svs[MT_MAX];
+            for (int u = 0; u < M; ++u) {
+                const AQ* aq = &g_mt.aq[g_mt.ut[d][u]][g_mt.uk[d][u]];
+                q16s[u] = aq->q16;
+                svs[u] = &aq->sv[0][0];
+            }
             for (int r = rc; r < re; r += 2) {
                 const uint8_t* c0 = lb->xp[e][2] + (size_t)r * row_cb;
                 const uint8_t* s0 = lb->xp[e][3] + (size_t)r * row_sb;
                 float d0[MT_MAX], d1[MT_MAX];
-                dot_m(c0, s0, c0 + row_cb, s0 + row_sb, xs, M, INTER, d0, d1);
+                dot_m(c0, s0, c0 + row_cb, s0 + row_sb, q16s, svs, M, INTER, d0, d1);
                 for (int u = 0; u < M; ++u) {
                     dbuf[g_mt.ut[d][u]][g_mt.uk[d][u]][r - rc] = d0[u];
                     dbuf[g_mt.ut[d][u]][g_mt.uk[d][u]][r + 1 - rc] = d1[u];
@@ -984,7 +1077,7 @@ static void handle_request(uint32_t seq) {
         vs->wts[k] = sh->wts[k];
     }
     if (KERNEL_IS_INT(g_kernel) && !g_quant_scalar) {
-        quant_x_f16((const uint16_t*)sh->x, HIDDEN, &vs->xq);
+        quant_x_f16_k((const uint16_t*)sh->x, HIDDEN, &vs->xq, g_kernel == KERNEL_I16X2);
     } else {
         float x[HIDDEN];
         for (int i = 0; i < HIDDEN; ++i) x[i] = f16_to_f32(sh->x[i]);
@@ -1038,7 +1131,7 @@ static void handle_multi(uint32_t seq) {
             set_slots(vs, mask);
             for (int k = 0; k < TOPK; ++k) { vs->ids[k] = g_mt.ids[t][k]; vs->wts[k] = g_mt.wts[t][k]; }
             if (KERNEL_IS_INT(g_kernel) && !g_quant_scalar) {
-                quant_x_f16((const uint16_t*)sh->mt_x[t], HIDDEN, &vs->xq);
+                quant_x_f16_k((const uint16_t*)sh->mt_x[t], HIDDEN, &vs->xq, g_kernel == KERNEL_I16X2);
             } else {
                 float x[HIDDEN];
                 for (int i = 0; i < HIDDEN; ++i) x[i] = f16_to_f32(sh->mt_x[t][i]);
@@ -1054,7 +1147,7 @@ static void handle_multi(uint32_t seq) {
             for (int i = 0; i < HIDDEN; ++i) x[i] = f16_to_f32(sh->mt_x[t][i]);
             quant_x(x, HIDDEN, &g_mt.xq[t]);
         } else {
-            quant_x_f16((const uint16_t*)sh->mt_x[t], HIDDEN, &g_mt.xq[t]);
+            quant_x_f16_k((const uint16_t*)sh->mt_x[t], HIDDEN, &g_mt.xq[t], 0);
         }
         for (int k = 0; k < TOPK; ++k) {
             if (!((mask >> k) & 1u)) continue;
@@ -1519,9 +1612,9 @@ int main(int argc, char** argv) {
             if (trial % 17 == 0) for (int i = 16; i < 32; ++i) xh[i] = 0, xf32[i] = 0.f;  // all-zero block
             memset(&qa, 0, sizeof qa); memset(&qb, 0, sizeof qb);
             quant_x(xf32, HIDDEN, &qa);
-            quant_x_f16(xh, HIDDEN, &qb);
+            quant_x_f16_k(xh, HIDDEN, &qb, 1);
             if (memcmp(&qa, &qb, sizeof qa)) ++bad;
-            for (int bb = 0; bb < HIDDEN / 16; ++bb) quant_block_v(&qb, bb, _mm512_loadu_ps(xf32 + 16 * bb));  // activation path
+            for (int bb = 0; bb < HIDDEN / 16; ++bb) quant_block_v_x2(&qb, bb, _mm512_loadu_ps(xf32 + 16 * bb));  // activation path
             if (memcmp(&qa, &qb, sizeof qa)) ++bad;
         }
         printf("vector quant vs scalar quant: %s (%ld mismatching of 4000)\n", bad ? "MISMATCH" : "bit-identical", bad);

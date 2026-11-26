@@ -112,19 +112,45 @@ pub fn probe(bytes: []const u8) ProbeResult {
     return .{ .ok = .{ .w = @intCast(w), .h = @intCast(h) } };
 }
 
-/// Base64 (standard or URL-safe alphabet) into `out`; skips whitespace, JSON's `\/` backslashes and padding.
+/// Base64 (standard or URL-safe alphabet) into `out`; skips whitespace, JSON's `\/`, `\n`, `\r`, `\t` escapes and padding.
 pub fn base64_decode(src: []const u8, out: []u8) ?usize {
     var acc: u32 = 0;
     var bits: u5 = 0;
     var n: usize = 0;
-    for (src) |c| {
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        const c = src[i];
+        if (c == '\\') {
+            if (i + 1 >= src.len) return null;
+            switch (src[i + 1]) {
+                '/' => {
+                    i += 1;
+                    // fall through to decode '/' as 63
+                    acc = (acc << 6) | 63;
+                    bits += 6;
+                    if (bits >= 8) {
+                        bits -= 8;
+                        if (n >= out.len) return null;
+                        out[n] = @truncate(acc >> bits);
+                        n += 1;
+                        acc &= (@as(u32, 1) << bits) - 1;
+                    }
+                    continue;
+                },
+                'n', 'r', 't' => {
+                    i += 1;
+                    continue;
+                },
+                else => return null,
+            }
+        }
         const v: u32 = switch (c) {
             'A'...'Z' => c - 'A',
             'a'...'z' => c - 'a' + 26,
             '0'...'9' => c - '0' + 52,
             '+', '-' => 62,
             '/', '_' => 63,
-            '=', '\\', ' ', '\n', '\r', '\t' => continue,
+            '=', ' ', '\n', '\r', '\t' => continue,
             else => return null,
         };
         acc = (acc << 6) | v;

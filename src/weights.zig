@@ -63,6 +63,7 @@ pub const ModelWeights = struct {
     mode: constants.QuantMode = .nvfp4,
     arena: vram_arena.VRAMArena = .{},
     pinned_host_embed: ?*anyopaque = null,
+    pinned_host_markov_w1: ?*anyopaque = null,
 
     // Small-GPU expert offload: banks that do not fit the VRAM budget live in ONE mapped pinned host
     // allocation and are read zero-copy over PCIe. Bit (2 * layer + {0: w13, 1: w2}) set = bank on host.
@@ -97,6 +98,10 @@ pub const ModelWeights = struct {
         if (self.pinned_host_embed) |host_ptr| {
             tiger.assert_cuda(cuda.squid_cuda_free_host(host_ptr));
             self.pinned_host_embed = null;
+        }
+        if (self.pinned_host_markov_w1) |host_ptr| {
+            tiger.assert_cuda(cuda.squid_cuda_free_host(host_ptr));
+            self.pinned_host_markov_w1 = null;
         }
         if (self.pinned_host_experts) |host_ptr| {
             if (self.host_experts_thp) {
@@ -469,6 +474,7 @@ pub const ModelWeights = struct {
                 mtp_kind,
                 d_stage,
                 d_amax,
+                embed_on_host,
                 has_pruned_draft_vocab,
                 draft_vocab_host,
                 draft_vocab_count,
@@ -758,6 +764,7 @@ pub const ModelWeights = struct {
         mtp_kind: constants.WeightKind,
         d_stage: *anyopaque,
         d_amax: *f32,
+        markov_w1_on_host: bool,
         has_pruned_draft_vocab: bool,
         draft_vocab_host: []const i32,
         draft_vocab_count: u32,
@@ -795,7 +802,22 @@ pub const ModelWeights = struct {
         self.dspark.mask_embed = self.upload_bf16(sf_mtp, "mask_embed", constants.hidden_dim);
         self.dspark.norm_w = self.upload_bf16(sf_mtp, "norm.weight", constants.hidden_dim);
         self.dspark.markov_dflare_norm = self.upload_bf16(sf_mtp, "markov_head.dflare_norm.weight", constants.hidden_dim);
-        self.dspark.markov_w1 = self.upload_bf16(sf_mtp, "markov_head.markov_w1.weight", @as(u64, constants.vocab_padded_count) * constants.mtp_markov_rank);
+        if (markov_w1_on_host) {
+            const wi = sf_mtp.lookup("markov_head.markov_w1.weight");
+            const w1_bytes: usize = @as(usize, constants.vocab_padded_count) * constants.mtp_markov_rank * 2;
+            tiger.assert(wi.byte_length == w1_bytes);
+            var h_ptr: ?*anyopaque = null;
+            tiger.assert_cuda(cuda.squid_cuda_malloc_host_pinned(&h_ptr, w1_bytes, 1));
+            tiger.assert(h_ptr != null);
+            self.pinned_host_markov_w1 = h_ptr;
+            sf_mtp.copy_to_host(wi, @ptrCast(h_ptr.?), w1_bytes);
+            var dev_ptr: ?*anyopaque = null;
+            tiger.assert_cuda(cuda.squid_cuda_host_get_device_pointer(&dev_ptr, h_ptr.?));
+            self.dspark.markov_w1 = dev_ptr;
+            tiger.print_stdout("[dspark] markov_w1 pinned in zero-copy host RAM (saved {d:.0} MiB VRAM)\n", .{@as(f64, @floatFromInt(w1_bytes)) / 1048576.0});
+        } else {
+            self.dspark.markov_w1 = self.upload_bf16(sf_mtp, "markov_head.markov_w1.weight", @as(u64, constants.vocab_padded_count) * constants.mtp_markov_rank);
+        }
         self.dspark.rnn_bias = self.upload_bf16(sf_mtp, "markov_head.rnn_proj.bias", 3 * constants.mtp_markov_rank);
         self.dspark.hidden_out_w = self.upload_bf16(sf_mtp, "markov_head.hidden_out.weight", @as(u64, constants.hidden_dim) * constants.mtp_markov_rank);
         self.dspark.hidden_out_b = self.upload_bf16(sf_mtp, "markov_head.hidden_out.bias", constants.hidden_dim);
@@ -833,7 +855,12 @@ pub const ModelWeights = struct {
                     @memcpy(h_sub[idx * row_bytes ..][0..row_bytes], h_unembed[src_off..][0..row_bytes]);
                 }
                 tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d(d_stage, @ptrCast(h_sub.ptr), h_sub.len));
-                self.dspark.unembed_draft = self.pack_linear(d_stage, draft_vocab_count, constants.hidden_dim, mtp_kind, d_amax);
+                // In NVFP4 mode, dspark_base_logits indexes self.unembed directly via draft_vocab_ids (0 extra VRAM!).
+                if (mtp_kind == .nvfp4 and self.unembed.kind == @intFromEnum(constants.WeightKind.nvfp4)) {
+                    self.dspark.unembed_draft = self.unembed;
+                } else {
+                    self.dspark.unembed_draft = self.pack_linear(d_stage, draft_vocab_count, constants.hidden_dim, mtp_kind, d_amax);
+                }
             } else {
                 self.dspark.draft_vocab_size = constants.vocab_unpadded_count;
                 self.dspark.draft_vocab_ids = null;
@@ -1037,20 +1064,31 @@ fn stage_layer_raw(sf: *const safetensors.SafetensorsFile, layer_idx: u32, suffi
 fn try_load_draft_vocab(model_directory: []const u8, quant_mode: constants.QuantMode) ?[]i32 {
     if (quant_mode == .exact) return null;
     const env_dv = tiger.getenv("SQUID_DRAFT_VOCAB");
-    var prefer_49k: bool = false;
+    var explicit_path: ?[]const u8 = null;
+    var prefer: u8 = 0; // 0=default, 1=104k, 2=64k, 3=49k, 4=32k
     if (env_dv) |ptr| {
         const s = std.mem.span(ptr);
         if (std.mem.eql(u8, s, "full")) return null;
-        if (std.mem.eql(u8, s, "49k")) prefer_49k = true;
+        if (std.mem.eql(u8, s, "104k")) prefer = 1 else if (std.mem.eql(u8, s, "64k")) prefer = 2 else if (std.mem.eql(u8, s, "49k")) prefer = 3 else if (std.mem.eql(u8, s, "32k")) prefer = 4 else if (s.len > 0 and (s[0] == '/' or s[0] == '.')) explicit_path = s;
     }
-    const candidates: [2][]const u8 = if (prefer_49k)
-        .{ "/draft_vocab_49k.bin", "/draft_vocab_32k.bin" }
-    else
-        .{ "/draft_vocab_32k.bin", "/draft_vocab_49k.bin" };
+    const candidates: [4][]const u8 = switch (prefer) {
+        1 => .{ "/draft_vocab_104k.bin", "/draft_vocab_64k.bin", "/draft_vocab_49k.bin", "/draft_vocab_32k.bin" },
+        2 => .{ "/draft_vocab_64k.bin", "/draft_vocab_104k.bin", "/draft_vocab_49k.bin", "/draft_vocab_32k.bin" },
+        3 => .{ "/draft_vocab_49k.bin", "/draft_vocab_32k.bin", "/draft_vocab_64k.bin", "/draft_vocab_104k.bin" },
+        4 => .{ "/draft_vocab_32k.bin", "/draft_vocab_49k.bin", "/draft_vocab_64k.bin", "/draft_vocab_104k.bin" },
+        else => .{ "/draft_vocab_104k.bin", "/draft_vocab_64k.bin", "/draft_vocab_32k.bin", "/draft_vocab_49k.bin" },
+    };
 
     var path_buf: [1024]u8 = undefined;
-    for (candidates) |suffix| {
-        const path_z = tiger.format_path_z(&path_buf, model_directory, suffix);
+    const n_try: usize = if (explicit_path != null) 1 else candidates.len;
+    var ci: usize = 0;
+    while (ci < n_try) : (ci += 1) {
+        const path_z: [*:0]const u8 = if (explicit_path) |ep| blk: {
+            tiger.assert(ep.len + 1 <= path_buf.len);
+            @memcpy(path_buf[0..ep.len], ep);
+            path_buf[ep.len] = 0;
+            break :blk @ptrCast(&path_buf);
+        } else tiger.format_path_z(&path_buf, model_directory, candidates[ci]);
         const fd: i32 = tiger.open(path_z, tiger.O_RDONLY);
         if (fd < 0) continue;
         defer _ = tiger.close(fd);
@@ -1130,7 +1168,7 @@ fn plan_host_expert_banks(quant_mode: constants.QuantMode, base_vram_bytes: u64,
         var free_b: usize = 0;
         var total_b: usize = 0;
         tiger.assert_cuda(cuda.squid_cuda_mem_get_info(&free_b, &total_b));
-        const margin: u64 = env_mib("SQUID_VRAM_MARGIN_MB") orelse 192 * 1024 * 1024;
+        const margin: u64 = env_mib("SQUID_VRAM_MARGIN_MB") orelse 160 * 1024 * 1024;
         const need: u64 = base_vram_bytes + reserve_bytes + margin;
         budget = if (free_b > need) free_b - need else 0;
         tiger.print_stdout(
@@ -1160,13 +1198,26 @@ fn plan_host_expert_banks(quant_mode: constants.QuantMode, base_vram_bytes: u64,
         n += 1;
     }
     tiger.assert(n == constants.layer_count);
+    // When CPU MoE is enabled, a layer must have BOTH w13 and w2 on the host to run on the CPU/decode-cache;
+    // placing only w2 in VRAM strands w13 on direct PCIe reads (3x/token for loop layers!). Place whole layers only.
+    const whole_layers: bool = if (tiger.getenv("SQUID_CPU_MOE")) |v| v[0] != '0' else false;
     for (order) |layer| {
-        var b: u32 = 0;
-        while (b < 2) : (b += 1) {
-            const bytes = expert_bank_movable_bytes(quant_mode, layer, b);
-            if (used + bytes <= budget) {
-                used += bytes;
-                host &= ~(@as(u64, 1) << @intCast(2 * layer + b));
+        if (whole_layers) {
+            const b0 = expert_bank_movable_bytes(quant_mode, layer, 0);
+            const b1 = expert_bank_movable_bytes(quant_mode, layer, 1);
+            if (used + b0 + b1 <= budget) {
+                used += b0 + b1;
+                host &= ~(@as(u64, 1) << @intCast(2 * layer));
+                host &= ~(@as(u64, 1) << @intCast(2 * layer + 1));
+            }
+        } else {
+            var b: u32 = 0;
+            while (b < 2) : (b += 1) {
+                const bytes = expert_bank_movable_bytes(quant_mode, layer, b);
+                if (used + bytes <= budget) {
+                    used += bytes;
+                    host &= ~(@as(u64, 1) << @intCast(2 * layer + b));
+                }
             }
         }
     }
@@ -1286,7 +1337,9 @@ fn compute_total_vram_bytes(
         total += tiger.align_up_u64(constants.hidden_dim * 2, a); // mask_embed
         total += tiger.align_up_u64(constants.hidden_dim * 2, a); // norm_w
         total += tiger.align_up_u64(constants.hidden_dim * 2, a); // markov_dflare_norm
-        total += tiger.align_up_u64(@as(u64, constants.vocab_padded_count) * constants.mtp_markov_rank * 2, a); // markov_w1
+        if (!embed_on_host) {
+            total += tiger.align_up_u64(@as(u64, constants.vocab_padded_count) * constants.mtp_markov_rank * 2, a); // markov_w1
+        }
         total += tiger.align_up_u64(3 * constants.mtp_markov_rank * 2, a); // rnn_bias
         total += tiger.align_up_u64(@as(u64, constants.hidden_dim) * constants.mtp_markov_rank * 2, a); // hidden_out_w
         total += tiger.align_up_u64(constants.hidden_dim * 2, a); // hidden_out_b
@@ -1295,7 +1348,9 @@ fn compute_total_vram_bytes(
 
         if (has_pruned_draft_vocab) {
             total += tiger.align_up_u64(@as(u64, draft_vocab_count) * 4, a); // draft_vocab_ids
-            total += constants.linear_weight_vram_bytes(draft_vocab_count, constants.hidden_dim, mtp_kind); // unembed_draft
+            if (!(mtp_kind == .nvfp4 and quant_mode == .nvfp4)) {
+                total += constants.linear_weight_vram_bytes(draft_vocab_count, constants.hidden_dim, mtp_kind); // unembed_draft
+            }
         }
         total += tiger.align_up_u64(@as(u64, draft_vocab_count) * 4, a); // fold_b
         total += constants.linear_weight_vram_bytes(draft_vocab_count, constants.mtp_markov_rank, mtp_kind); // fold_w
