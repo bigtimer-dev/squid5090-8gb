@@ -735,10 +735,11 @@ p_wgemm_kernel(
             const __half2 s = sc[nt][kk];
             if constexpr (FMT == 0) {
                 const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + (kc >> 1));
-                const uint32_t b0 = (wd.x >> (8 * c)) & 0xFFu;
-                const uint32_t b1 = (wd.y >> (8 * c)) & 0xFFu;
-                __half2 h0 = __hmul2(cvt_e2m1x2_to_half2(b0), s);
-                __half2 h1 = __hmul2(cvt_e2m1x2_to_half2(b1), s);
+                const uint32_t packed = __byte_perm(wd.x, wd.y, c | ((c + 4) << 4));
+                __half2 w0, w1;
+                cvt_e2m1x4_to_half2x2(packed, w0, w1);
+                __half2 h0 = __hmul2(w0, s);
+                __half2 h1 = __hmul2(w1, s);
                 b[kk][nt][0] = *reinterpret_cast<const uint32_t*>(&h0);
                 b[kk][nt][1] = *reinterpret_cast<const uint32_t*>(&h1);
             } else {
@@ -839,8 +840,9 @@ constexpr int PREFILL_STAGE_MAX = PREFILL_STAGE_SLOTS + 64; // + VRAM borrowed f
 struct PrefillStage {
     uint8_t* slot[PREFILL_STAGE_MAX] = {};
     size_t sz[PREFILL_STAGE_MAX] = {};
+    int own_n = 0;          // its own dedicated slots (0..PREFILL_STAGE_SLOTS)
     int n = 0;              // slots in the ring: its own, then the borrowed ones
-    size_t slot_bytes = 0;  // size of its own slots (0: stage off)
+    size_t slot_bytes = 0;  // size of its own slots (0: borrow-only or off)
     cudaStream_t copy = nullptr;
     cudaEvent_t ready[PREFILL_STAGE_MAX] = {}, freed[PREFILL_STAGE_MAX] = {}, borrowed = nullptr;
     unsigned seq = 0;
@@ -872,18 +874,17 @@ static void dispatch_wgemm_tm(
     PrefillStage& st = g_stage;
     const size_t pc = (size_t)NE * C::CODE_ROW, ps = (size_t)NE * C::SCALE_ROW;
     const size_t pe = pc + ps;
-    const int G = (st.slot_bytes > 256) ? (int)((st.slot_bytes - 256) / pe) : 0; // its own slots hold >= 1
-    if (G >= 1 && B >= st.min_b && prefill_bank_on_host(eb.data)) {
+    if (st.n > 0 && st.copy != nullptr && B >= st.min_b && prefill_bank_on_host(eb.data)) {
         for (int e_lo = 0; e_lo < NUM_EXPERTS;) {
             const unsigned k = st.seq++ % (unsigned)st.n;
-            const int gk = (int)((st.sz[k] - 256) / pe); // >= 1: borrowed slots are at least PREFILL_STAGE_NEED
+            const int gk = (int)((st.sz[k] - 256) / pe); // >= 1: own & borrowed slots are at least PREFILL_STAGE_NEED
             const int e_hi = (e_lo + gk < NUM_EXPERTS) ? e_lo + gk : NUM_EXPERTS;
             const size_t ne = (size_t)(e_hi - e_lo);
             const uint8_t* gc = eb.data + e_lo * pc;   // the group in host RAM, read directly if a copy fails
             const uint8_t* gs = eb.scales + e_lo * ps;
             uint8_t* dc = st.slot[k];
             uint8_t* ds = dc + ((ne * pc + 255) & ~(size_t)255);
-            if (st.slot_bytes > 0) {
+            {
                 const bool ok = cudaStreamWaitEvent(st.copy, st.freed[k], 0) == cudaSuccess && // the slot's last GEMM is done
                                 cudaMemcpyAsync(dc, gc, ne * pc, cudaMemcpyDefault, st.copy) == cudaSuccess &&
                                 cudaMemcpyAsync(ds, gs, ne * ps, cudaMemcpyDefault, st.copy) == cudaSuccess &&
@@ -1556,35 +1557,38 @@ void prefill_tiles_set_host_banks(int banks_host) {
 // Allocates the stage (after the engine's VRAM is placed, so it takes what is left), if any bank is in host RAM.
 // Returns the bytes allocated.
 size_t prefill_stage_init() {
-    if (g_stage.slot_bytes > 0 || g_prefill_banks_host <= 0) return 0;
+    if (g_stage.copy != nullptr || g_prefill_banks_host <= 0) return 0;
     const char* v = getenv("SQUID_PREFILL_STAGE_MB");
     size_t want = (size_t)(v ? atoi(v) : 128) << 20;
     if (want == 0) return 0;
     const char* mb = getenv("SQUID_PREFILL_STAGE_MIN_B");
     g_stage.min_b = mb ? atoi(mb) : 0;
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
-    const size_t keep = (size_t)192 << 20; // what stays free for the CUDA graphs, cuBLAS and the driver
-    if (free_b < keep + want) want = (free_b > keep) ? free_b - keep : 0;
-    const size_t slot = (want / PREFILL_STAGE_SLOTS) & ~(size_t)255;
-    if (slot < PREFILL_STAGE_NEED) return 0; // banks a slot can't hold (one NVFP4 w13 expert) read directly
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&g_stage.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 0;
     if (cudaStreamCreateWithFlags(&g_stage.copy, cudaStreamNonBlocking) != cudaSuccess) return 0;
-    for (int k = 0; k < PREFILL_STAGE_SLOTS; ++k) {
-        if (cudaMalloc(&g_stage.slot[k], slot) != cudaSuccess ||
-            cudaEventCreateWithFlags(&g_stage.ready[k], cudaEventDisableTiming) != cudaSuccess ||
+    for (int k = 0; k < PREFILL_STAGE_MAX; ++k) {
+        if (cudaEventCreateWithFlags(&g_stage.ready[k], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&g_stage.freed[k], cudaEventDisableTiming) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+    }
+    if (cudaEventCreateWithFlags(&g_stage.borrowed, cudaEventDisableTiming) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
+    const size_t keep = (size_t)96 << 20; // what stays free for the CUDA graphs (~30 MiB), cuBLAS and the driver
+    if (free_b < keep + want) want = (free_b > keep) ? free_b - keep : 0;
+    const size_t slot = (want / PREFILL_STAGE_SLOTS) & ~(size_t)255;
+    if (slot < PREFILL_STAGE_NEED) return 0; // borrow-only mode: copy stream + events stay ready for prefill_stage_borrow
+    for (int k = 0; k < PREFILL_STAGE_SLOTS; ++k) {
+        if (cudaMalloc(&g_stage.slot[k], slot) != cudaSuccess) {
             (void)cudaGetLastError();
             for (int j = 0; j <= k; ++j) if (g_stage.slot[j]) { cudaFree(g_stage.slot[j]); g_stage.slot[j] = nullptr; }
             return 0;
         }
+        g_stage.sz[k] = slot;
     }
-    for (int k = PREFILL_STAGE_SLOTS; k < PREFILL_STAGE_MAX; ++k)
-        if (cudaEventCreateWithFlags(&g_stage.ready[k], cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&g_stage.freed[k], cudaEventDisableTiming) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
-    if (cudaEventCreateWithFlags(&g_stage.borrowed, cudaEventDisableTiming) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
-    for (int k = 0; k < PREFILL_STAGE_SLOTS; ++k) g_stage.sz[k] = slot;
+    g_stage.own_n = PREFILL_STAGE_SLOTS;
     g_stage.n = PREFILL_STAGE_SLOTS;
     g_stage.slot_bytes = slot;
     return slot * PREFILL_STAGE_SLOTS;
@@ -1596,16 +1600,17 @@ size_t prefill_stage_init() {
 // runs further ahead: through attention and the VRAM-bank layers it fetches the next host layers' experts. Returns the
 // slots taken (0 for a batch below the stage's minimum, which reads host RAM directly).
 int prefill_stage_borrow(const uint64_t* ptrs, const uint64_t* sizes, int n, int b, cudaStream_t stream) {
-    if (g_stage.slot_bytes == 0 || b < g_stage.min_b) return 0;
+    if (!g_stage.copy || b < g_stage.min_b) return 0;
+    const size_t cap = g_stage.slot_bytes > 0 ? g_stage.slot_bytes : ((size_t)64 << 20);
     int m = 0;
     for (int i = 0; i < n; ++i) {
         uint64_t a = (ptrs[i] + 255) & ~(uint64_t)255;
         const uint64_t end = (ptrs[i] + sizes[i]) & ~(uint64_t)255;
-        while (end > a && end - a >= PREFILL_STAGE_NEED && PREFILL_STAGE_SLOTS + m < PREFILL_STAGE_MAX) {
+        while (end > a && end - a >= PREFILL_STAGE_NEED && g_stage.own_n + m < PREFILL_STAGE_MAX) {
             uint64_t sz = end - a;
-            if (sz > g_stage.slot_bytes) sz = (sz - g_stage.slot_bytes >= PREFILL_STAGE_NEED) ? g_stage.slot_bytes : sz;
-            g_stage.slot[PREFILL_STAGE_SLOTS + m] = reinterpret_cast<uint8_t*>(a);
-            g_stage.sz[PREFILL_STAGE_SLOTS + m] = sz;
+            if (sz > cap) sz = (sz - cap >= PREFILL_STAGE_NEED) ? cap : sz;
+            g_stage.slot[g_stage.own_n + m] = reinterpret_cast<uint8_t*>(a);
+            g_stage.sz[g_stage.own_n + m] = sz;
             a += sz;
             ++m;
         }
@@ -1613,14 +1618,14 @@ int prefill_stage_borrow(const uint64_t* ptrs, const uint64_t* sizes, int n, int
     if (m == 0) return 0;
     if (cudaEventRecord(g_stage.borrowed, stream) != cudaSuccess ||
         cudaStreamWaitEvent(g_stage.copy, g_stage.borrowed, 0) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
-    g_stage.n = PREFILL_STAGE_SLOTS + m;
+    g_stage.n = g_stage.own_n + m;
     return m;
 }
 
 // Ends the loan: later groups use only the stage's own slots. Work already queued on the stream still reads the
 // borrowed regions, so the caller orders its next writes to them on that stream.
 void prefill_stage_return() {
-    g_stage.n = PREFILL_STAGE_SLOTS;
+    g_stage.n = g_stage.own_n;
 }
 
 static int prefill_tile_rows(int B) {

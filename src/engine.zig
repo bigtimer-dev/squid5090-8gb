@@ -635,16 +635,19 @@ pub const Engine = struct {
         self.taps = self.arena.alloc_many(f32, 4 * b_max * constants.hidden_dim);
         self.ds_mix = self.arena.alloc_many(f32, 3 * b_max * constants.hidden_dim);
         self.ds_kv = self.arena.alloc_many(f32, b_max * 2 * constants.kv_dim);
-        self.ds_ws = self.arena.alloc_many(f32, constants.dspark_workspace_floats);
+        self.ds_ws = if (has_dspark) self.arena.alloc_many(f32, constants.dspark_workspace_floats) else self.split_buf;
         self.lm_blk_val = self.arena.alloc_many(f32, b_max * 1024);
         self.lm_blk_idx = self.arena.alloc_many(i32, b_max * 1024);
-        self.lm_logits = self.arena.alloc_many(f32, b_max * constants.vocab_unpadded_count);
+        // Alias lm_logits inside split_buf (non-overlapping: split_buf only live in attention, lm_logits only in lm_head/sample).
+        comptime tiger.assert(constants.mtp_block_size_max * constants.vocab_unpadded_count <= constants.split_buffer_floats);
+        self.lm_logits = self.split_buf;
         self.d_sample_cfg = self.arena.alloc_one(cuda.CSampleConfig);
         const zero_cfg: cuda.CSampleConfig = .{};
         tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_sample_cfg), @ptrCast(&zero_cfg), @sizeOf(cuda.CSampleConfig), self.stream));
 
         // Fast batched prefill arena (B <= prefill_cap)
         const pb: u64 = self.prefill_cap;
+        const pa = constants.vram_alignment_bytes;
         self.p_tokens = self.arena.alloc_many(i32, pb);
         self.p_pos_vec = self.arena.alloc_many(i32, prefill_sub_chunks_max);
         self.p_hidden = self.arena.alloc_many(f32, pb * constants.hidden_dim);
@@ -653,38 +656,87 @@ pub const Engine = struct {
         self.p_blocks = self.arena.alloc_many(f32, pb * 4 * constants.hidden_dim);
         self.p_saved = self.arena.alloc_many(f32, pb * constants.hidden_dim);
         self.p_prior_last = self.arena.alloc_many(f32, pb * constants.hidden_dim);
-        s_idx = 0;
-        while (s_idx < 3) : (s_idx += 1) {
-            self.p_attn_in[s_idx] = self.arena.alloc_many(f32, pb * constants.hidden_dim);
-            self.p_attn_in_h[s_idx] = self.arena.alloc_raw(pb * constants.hidden_dim * 2);
-        }
-        self.p_qrgs = self.arena.alloc_many(f32, pb * constants.qrgs_out_dim);
-        self.p_k_proj = self.arena.alloc_many(f32, pb * constants.kv_dim);
-        self.p_v_proj = self.arena.alloc_many(f32, pb * constants.kv_dim);
-        self.p_attn_gated_h = self.arena.alloc_raw(pb * constants.query_dim * 2);
-        self.p_o_proj = self.arena.alloc_many(f32, pb * constants.hidden_dim);
         self.p_residual = self.arena.alloc_many(f32, pb * constants.hidden_dim);
-        self.p_mlp_in = self.arena.alloc_many(f32, pb * constants.hidden_dim);
-        self.p_mlp_normed = self.arena.alloc_many(f32, pb * constants.hidden_dim);
-        self.p_mlp_normed_h = self.arena.alloc_raw(pb * constants.hidden_dim * 2);
-        self.p_router_logits = self.arena.alloc_many(f32, pb * constants.expert_count);
         self.p_route_ids = self.arena.alloc_many(i32, pb * constants.top_k_experts);
         self.p_route_w = self.arena.alloc_many(f32, pb * constants.top_k_experts);
         self.p_exp_offsets = self.arena.alloc_many(i32, 1024);
         self.p_sorted_tok = self.arena.alloc_many(i32, pb * constants.top_k_experts);
         self.p_sorted_slot = self.arena.alloc_many(i32, pb * constants.top_k_experts);
         self.p_sorted_w = self.arena.alloc_many(f32, pb * constants.top_k_experts);
-        self.p_moe_act_h = self.arena.alloc_raw(pb * constants.top_k_experts * constants.intermediate_dim * 2);
+        // Alias p_w_f16 (only used by cuBLAS GEMMs: ctrl/qkv/sconv/o/router) inside p_moe_act_h (only live moe_gate_up -> moe_down).
+        const moe_act_bytes: u64 = @max(
+            pb * constants.top_k_experts * constants.intermediate_dim * 2,
+            @as(u64, constants.qrgs_out_dim) * constants.hidden_dim * 2,
+        );
+        self.p_moe_act_h = self.arena.alloc_raw(moe_act_bytes);
+        self.p_w_f16 = self.p_moe_act_h;
+        // Alias disjoint prefill visit-stage buffers inside p_moe_slot_out (only live moe_down -> next visit sconv_post_res).
+        const slot_out_bytes: u64 = pb * constants.top_k_experts * constants.hidden_dim * 4;
         self.p_moe_slot_out = self.arena.alloc_many(f32, pb * constants.top_k_experts * constants.hidden_dim);
-        self.p_taps = self.arena.alloc_many(f32, 4 * pb * constants.hidden_dim);
-        self.p_w_f16 = self.arena.alloc_raw(@as(u64, constants.qrgs_out_dim) * constants.hidden_dim * 2);
-        self.p_ctrl_msg = self.arena.alloc_many(f32, pb * constants.hidden_dim);
-        self.p_ctrl_cat_h = self.arena.alloc_raw(pb * 2 * constants.hidden_dim * 2);
-        self.p_ctrl_d = self.arena.alloc_many(f32, pb * constants.gate_rank);
-        self.p_ctrl_d_h = self.arena.alloc_raw(pb * constants.gate_rank * 2);
-        // Alias p_ctrl_f and p_ctrl_g inside p_qrgs (non-overlapping lifetimes: 2*2304=4608 <= 6552)
-        self.p_ctrl_f = self.p_qrgs;
-        self.p_ctrl_g = self.p_qrgs + pb * constants.hidden_dim;
+        {
+            const base: usize = @intFromPtr(self.p_moe_slot_out);
+            const h_f32: u64 = tiger.align_up_u64(pb * constants.hidden_dim * 4, pa);
+            const h_f16: u64 = tiger.align_up_u64(pb * constants.hidden_dim * 2, pa);
+            const cd_f32: u64 = tiger.align_up_u64(pb * constants.gate_rank * 4, pa);
+            const cd_f16: u64 = tiger.align_up_u64(pb * constants.gate_rank * 2, pa);
+            // Stage A (depth_norm + ctrl): p_ctrl_msg, p_ctrl_f/cat_h (disjoint in controller_one), p_ctrl_g, p_attn_in[0..2], p_attn_in_h[0..2], p_ctrl_d, p_ctrl_d_h
+            var off: u64 = 0;
+            self.p_ctrl_msg = @ptrFromInt(base + @as(usize, @intCast(off)));
+            off += h_f32;
+            self.p_ctrl_f = @ptrFromInt(base + @as(usize, @intCast(off)));
+            self.p_ctrl_cat_h = @ptrFromInt(base + @as(usize, @intCast(off)));
+            off += h_f32;
+            self.p_ctrl_g = @ptrFromInt(base + @as(usize, @intCast(off)));
+            off += h_f32;
+            const ai0_off: u64 = off;
+            s_idx = 0;
+            while (s_idx < 3) : (s_idx += 1) {
+                self.p_attn_in[s_idx] = @ptrFromInt(base + @as(usize, @intCast(off)));
+                off += h_f32;
+            }
+            const aih0_off: u64 = off;
+            s_idx = 0;
+            while (s_idx < 3) : (s_idx += 1) {
+                self.p_attn_in_h[s_idx] = @ptrFromInt(base + @as(usize, @intCast(off)));
+                off += h_f16;
+            }
+            const cd_off: u64 = off;
+            self.p_ctrl_d = @ptrFromInt(base + @as(usize, @intCast(off)));
+            off += cd_f32;
+            self.p_ctrl_d_h = @ptrFromInt(base + @as(usize, @intCast(off)));
+            off += cd_f16;
+            tiger.assert(off <= slot_out_bytes);
+
+            // Stage B (qkv + sconv + attn + o_proj): lives below aih0_off so p_attn_in_h[0..2] and p_ctrl_d stay intact!
+            var off_b: u64 = 0;
+            self.p_qrgs = @ptrFromInt(base + @as(usize, @intCast(off_b)));
+            off_b += tiger.align_up_u64(pb * constants.qrgs_out_dim * 4, pa);
+            self.p_k_proj = @ptrFromInt(base + @as(usize, @intCast(off_b)));
+            off_b += tiger.align_up_u64(pb * constants.kv_dim * 4, pa);
+            self.p_v_proj = @ptrFromInt(base + @as(usize, @intCast(off_b)));
+            off_b += tiger.align_up_u64(pb * constants.kv_dim * 4, pa);
+            self.p_attn_gated_h = @ptrFromInt(base + @as(usize, @intCast(off_b)));
+            off_b += tiger.align_up_u64(pb * constants.query_dim * 2, pa);
+            self.p_o_proj = @ptrFromInt(base + @as(usize, @intCast(off_b)));
+            off_b += h_f32;
+            tiger.assert(off_b <= aih0_off);
+
+            // Stage C (mlp_depth_norm + mlp_ctrl + router + moe_gate_up): lives in [ai0_off .. cd_off), disjoint from p_ctrl_*!
+            // p_mlp_in aliases p_attn_in[2] (for !is_global & use_prior, cs=0,1 write attn_in[0,1] leaving attn_in[2] intact,
+            // and cs=2 runs in-place; for Stage C, attn_in[2] is dead and disjoint from p_mlp_normed/h & p_router_logits).
+            self.p_mlp_in = self.p_attn_in[2];
+            self.p_mlp_normed = @ptrFromInt(base + @as(usize, @intCast(ai0_off)));
+            self.p_mlp_normed_h = @ptrFromInt(base + @as(usize, @intCast(ai0_off + h_f32)));
+            self.p_router_logits = @ptrFromInt(base + @as(usize, @intCast(ai0_off + h_f32 + h_f16)));
+            const rl_bytes: u64 = tiger.align_up_u64(pb * constants.expert_count * 4, pa);
+            tiger.assert(ai0_off + h_f32 + h_f16 + rl_bytes <= ai0_off + 2 * h_f32);
+            tiger.assert(ai0_off + 3 * h_f32 <= cd_off);
+        }
+        if (has_dspark) {
+            self.p_taps = self.arena.alloc_many(f32, 4 * pb * constants.hidden_dim);
+        } else {
+            self.p_taps = self.p_moe_slot_out; // unused when !has_dspark
+        }
 
         // Paired TigerStyle invariant: Pass 1 == Pass 2!
         self.arena.assert_exact_fill();
@@ -707,7 +759,7 @@ pub const Engine = struct {
         const stage_b: u64 = cuda.squid_prefill_stage_init();
         if (stage_b > 0) tiger.print_stdout("[stage] prefill expert GEMMs copy host-RAM experts through {d:.0} MiB of VRAM\n", .{@as(f64, @floatFromInt(stage_b)) / 1048576.0});
         if (tiger.getenv("SQUID_PREFILL_STAGE_LEND")) |v| self.stage_lend_on = v[0] != '0';
-        if (stage_b > 0 and self.stage_lend_on and self.dcache_tail_pos.len > 0)
+        if ((stage_b > 0 or weights.host_expert_banks != 0) and self.stage_lend_on and self.dcache_tail_pos.len > 0)
             tiger.print_stdout("[stage] prefill also borrows the decode cache's usable KV-tail slots (up to {d:.0} MiB)\n", .{@as(f64, @floatFromInt(self.dcache_tail_pe * self.dcache_tail_pos.len)) / 1048576.0});
     }
 
@@ -1574,6 +1626,7 @@ pub const Engine = struct {
     /// whole VRAM banks; the hole slots are re-uploaded by the next ensure_decode_cache.
     fn dcache_holes_restore(self: *Engine) void {
         if (self.dcache_nh == 0 or !self.dcache_holes_dirty) return;
+        self.dcache_fill_join(); // no lazy upload may still be writing the holes on aux_stream
         const hb: [*]const u8 = @ptrCast(self.dcache_demote_host.?);
         const pe: usize = @intCast(self.dcache_esz[0] + self.dcache_esz[1] + self.dcache_esz[2] + self.dcache_esz[3]);
         for (0..self.dcache_nh) |t| {
@@ -2576,9 +2629,21 @@ pub const Engine = struct {
         stats.generated_tokens = 1;
         stats.last_token_id = first_tok;
         if (on_token) |cb| {
-            if (!cb(callback_context.?, first_tok)) return stats;
+            if (!cb(callback_context.?, first_tok)) {
+                self.stage_lend_end();
+                self.dcache_fill_join();
+                self.dcache_restore_persistent();
+                self.dcache_holes_restore();
+                return stats;
+            }
         }
-        if (first_tok == constants.eos_token_id or stats.generated_tokens >= max_new_tokens) return stats;
+        if (first_tok == constants.eos_token_id or stats.generated_tokens >= max_new_tokens) {
+            self.stage_lend_end();
+            self.dcache_fill_join();
+            self.dcache_restore_persistent();
+            self.dcache_holes_restore();
+            return stats;
+        }
 
         // Prepare decode CUDA Graph before starting decode timer
         // Drafting on the CPU + GPU expert path: the B = 1 loop's cache machinery (kick, decode bank, lazy fill, adapt,
@@ -2956,6 +3021,7 @@ pub const Engine = struct {
             self.img_rows[k] = null;
             if (im.start + im.tokens <= start_pos) continue;
             self.dbank_valid = false; // as before a prefill chunk: the region holds the decode bank / cache
+            self.dcache_fill_join(); // ensure no lazy upload is still writing bank A or holes on aux_stream
             self.dcache_holes_restore();
             self.dcache_valid = false;
             self.img_rows[k] = vis.embeddings(im, region, have, self.stream) orelse return false;
@@ -3123,6 +3189,7 @@ pub const Engine = struct {
     fn prefill_chunk_batched(self: *Engine, prompt: []const i32, start_i: u32, chunk_len: u32, commit_dspark: bool) void {
         tiger.assert(chunk_len >= 8 and chunk_len <= self.prefill_cap and (chunk_len % 8 == 0));
         self.dbank_valid = false; // the prefill buffers hold the decode bank / cache between prefills
+        self.dcache_fill_join(); // ensure no lazy upload is still writing bank A / holes / tails on aux_stream
         self.dcache_holes_restore();
         self.dcache_valid = false;
         self.stage_lend(chunk_len);
@@ -4224,9 +4291,10 @@ pub const Engine = struct {
                 ((self.cpu_moe_layers >> @intCast(l)) & 1 == 1 or spec_demoted);
             const spec_dcache: bool = spec_cpu and ((self.dcache_layers >> @intCast(l)) & 1 == 1 or spec_demoted);
             const spec_pcie: i32 = if (spec_demoted) -1 else self.dcache_pcie_h;
+            var mlp_udir_done: bool = false;
             if (spec_dcache and self.spec_multi and batch_size <= constants.mtp_block_size_max) {
                 // One CPU request for every token's uncached slots; the GPU computes each token's cached slots
-                // meanwhile; one wait adds the CPU's results.
+                // meanwhile; one wait adds the CPU's results (and fuses the rank-1 uncensor projection).
                 const glm = self.dcache_glist.?;
                 cuda.squid_launch_cpu_moe_post_cache_multi(self.mlp_normed_h, self.route_ids, self.route_w, self.cpu_moe_sh_dev.?, self.cpu_moe_ctr.?, @intCast(l), self.dcache_cmap.? + @as(usize, l) * constants.expert_count, glm, if (self.dcache_hist) |h| h + @as(usize, l) * constants.expert_count else null, spec_pcie, batch_size, self.stream);
                 if (self.spec_mtk) { // every token's GPU slots in one up + down pass, each distinct expert read once
@@ -4238,7 +4306,9 @@ pub const Engine = struct {
                         cuda.squid_launch_moe_slots_list_h(&self.dcache_w13, &self.dcache_w2, &self.dcache_w13b, &self.dcache_w2b, &lw.w13, &lw.w2, xh, self.route_w + t * constants.top_k_experts, self.moe_act_h, self.moe_down + t * constants.hidden_dim, glm + 32 * t, self.stream);
                     }
                 }
-                cuda.squid_launch_cpu_moe_wait_add_multi(self.cpu_moe_sh_dev.?, self.cpu_moe_ctr.?, self.moe_down, @ptrCast(self.cpu_moe_ctr.? + 1), glm, batch_size, self.stream);
+                const spec_udir: ?[*]const f32 = if (w.uncensor_dirs) |ud| ud + @as(usize, l) * constants.hidden_dim else null;
+                cuda.squid_launch_cpu_moe_wait_add_multi(self.cpu_moe_sh_dev.?, self.cpu_moe_ctr.?, self.moe_down, @ptrCast(self.cpu_moe_ctr.? + 1), glm, batch_size, spec_udir, self.stream);
+                mlp_udir_done = true;
             } else if (spec_cpu) {
                 var t: usize = 0;
                 while (t < b_usize) : (t += 1) {
@@ -4280,7 +4350,7 @@ pub const Engine = struct {
             }
             if (w.uncensor_dirs) |ud| {
                 const dir = ud + @as(usize, l) * constants.hidden_dim;
-                if (batch_size == 1) mlp_udir = dir else cuda.squid_launch_dir_project(self.moe_down, dir, batch_size, self.stream);
+                if (batch_size == 1) mlp_udir = dir else if (!mlp_udir_done) cuda.squid_launch_dir_project(self.moe_down, dir, batch_size, self.stream);
             }
 
             if (vi == 17 or vi == 29) {
@@ -4606,9 +4676,10 @@ fn compute_runtime_vram_bytes(
     total += tiger.align_up_u64(4 * b * constants.hidden_dim * 4, a); // taps
     total += tiger.align_up_u64(3 * b * constants.hidden_dim * 4, a); // ds_mix
     total += tiger.align_up_u64(b * 2 * constants.kv_dim * 4, a); // ds_kv
-    total += tiger.align_up_u64(constants.dspark_workspace_floats * 4, a); // ds_ws
-    total += 2 * tiger.align_up_u64(b * 1024 * 4, a); // lm_blk_val, lm_blk_idx
-    total += tiger.align_up_u64(b * constants.vocab_unpadded_count * 4, a); // lm_logits
+    if (has_dspark) {
+        total += tiger.align_up_u64(constants.dspark_workspace_floats * 4, a); // ds_ws
+    }
+    total += 2 * tiger.align_up_u64(b * 1024 * 4, a); // lm_blk_val, lm_blk_idx (lm_logits aliases split_buf)
     total += tiger.align_up_u64(@sizeOf(cuda.CSampleConfig), a); // d_sample_cfg
 
     // Fast batched prefill arena (B <= prefill_cap)
@@ -4618,24 +4689,15 @@ fn compute_runtime_vram_bytes(
     total += 3 * tiger.align_up_u64(pb * constants.hidden_dim * 4, a); // p_hidden, p_prelude, p_partial
     total += tiger.align_up_u64(pb * 4 * constants.hidden_dim * 4, a); // p_blocks
     total += 2 * tiger.align_up_u64(pb * constants.hidden_dim * 4, a); // p_saved, p_prior_last
-    total += 3 * (tiger.align_up_u64(pb * constants.hidden_dim * 4, a) + tiger.align_up_u64(pb * constants.hidden_dim * 2, a));
-    total += tiger.align_up_u64(pb * constants.qrgs_out_dim * 4, a);
-    total += 2 * tiger.align_up_u64(pb * constants.kv_dim * 4, a);
-    total += tiger.align_up_u64(pb * constants.query_dim * 2, a);
-    total += 4 * tiger.align_up_u64(pb * constants.hidden_dim * 4, a); // p_o_proj, p_residual, p_mlp_in, p_mlp_normed
-    total += tiger.align_up_u64(pb * constants.hidden_dim * 2, a); // p_mlp_normed_h
-    total += tiger.align_up_u64(pb * constants.expert_count * 4, a); // p_router_logits
+    total += tiger.align_up_u64(pb * constants.hidden_dim * 4, a); // p_residual (p_mlp_in & p_router_logits aliased in p_moe_slot_out)
     total += 2 * tiger.align_up_u64(pb * constants.top_k_experts * 4, a); // p_route_ids, p_route_w
     total += tiger.align_up_u64(1024 * 4, a); // p_exp_offsets + flat MoE tile table
     total += 3 * tiger.align_up_u64(pb * constants.top_k_experts * 4, a); // p_sorted_tok, p_sorted_slot, p_sorted_w
-    total += tiger.align_up_u64(pb * constants.top_k_experts * constants.intermediate_dim * 2, a); // p_moe_act_h
-    total += tiger.align_up_u64(pb * constants.top_k_experts * constants.hidden_dim * 4, a); // p_moe_slot_out
-    total += tiger.align_up_u64(4 * pb * constants.hidden_dim * 4, a); // p_taps
-    total += tiger.align_up_u64(@as(u64, constants.qrgs_out_dim) * constants.hidden_dim * 2, a); // p_w_f16
-    total += tiger.align_up_u64(pb * constants.hidden_dim * 4, a); // p_ctrl_msg
-    total += tiger.align_up_u64(pb * 2 * constants.hidden_dim * 2, a); // p_ctrl_cat_h
-    total += tiger.align_up_u64(pb * constants.gate_rank * 4, a); // p_ctrl_d
-    total += tiger.align_up_u64(pb * constants.gate_rank * 2, a); // p_ctrl_d_h
+    total += tiger.align_up_u64(@max(pb * constants.top_k_experts * constants.intermediate_dim * 2, @as(u64, constants.qrgs_out_dim) * constants.hidden_dim * 2), a); // p_moe_act_h (aliases p_w_f16)
+    total += tiger.align_up_u64(pb * constants.top_k_experts * constants.hidden_dim * 4, a); // p_moe_slot_out (aliases ctrl/attn_in/qrgs/k/v/attn_gated/o_proj/mlp_normed)
+    if (has_dspark) {
+        total += tiger.align_up_u64(4 * pb * constants.hidden_dim * 4, a); // p_taps
+    }
 
     return total;
 }

@@ -143,6 +143,31 @@ __device__ __forceinline__ __half2 cvt_e2m1x2_to_half2(uint32_t byte_val) {
     return *reinterpret_cast<__half2*>(&out);
 }
 
+// Decode 4 FP4 weights (low 16 bits of w: byte 0 -> h0, byte 1 -> h1), bit-identical to 2x cvt_e2m1x2_to_half2.
+__device__ __forceinline__ void cvt_e2m1x4_to_half2x2(uint32_t w, __half2& h0, __half2& h1) {
+#if __CUDA_ARCH__ >= 1000
+    uint32_t r0, r1;
+    uint16_t tmp = static_cast<uint16_t>(w);
+    asm("{ .reg .b8 b0, b1;\n"
+        "  mov.b16 {b0, b1}, %2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, b1; }\n"
+        : "=r"(r0), "=r"(r1) : "h"(tmp));
+    h0 = *reinterpret_cast<const __half2*>(&r0);
+    h1 = *reinterpret_cast<const __half2*>(&r1);
+#elif defined(SQUID_E2M1_LUT)
+    h0 = cvt_e2m1x2_to_half2(w & 0xFFu);
+    h1 = cvt_e2m1x2_to_half2((w >> 8) & 0xFFu);
+#else
+    const uint32_t mag = w & 0x7777u;
+    uint32_t lo = __byte_perm(0x3E3C3800u, 0x46444240u, mag);
+    lo |= __byte_perm(w << 4, w, 0x5140) & 0x80808080u;
+    const uint32_t r0 = __byte_perm(lo, 0u, 0x1404), r1 = __byte_perm(lo, 0u, 0x3424);
+    h0 = *reinterpret_cast<const __half2*>(&r0);
+    h1 = *reinterpret_cast<const __half2*>(&r1);
+#endif
+}
+
 // Unpack 8 FP4 weights (1 uint32) into 4x half2 with ZERO shifts/masks on Blackwell sm_120!
 __device__ __forceinline__ void cvt_e2m1x8_to_half2x4(
     uint32_t w, __half2& h0, __half2& h1, __half2& h2, __half2& h3) {

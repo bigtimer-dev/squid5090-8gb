@@ -185,7 +185,10 @@ __global__ void __launch_bounds__(kThreads) cpu_moe_post_cache_multi_kernel(
     uint32_t* hist_l, int pcie_h, int n) {
     constexpr int kHostTag = 1 << 16;  // = MOE_HOST_TAG (kernels_gemv.cu)
     __shared__ uint32_t s_mask[CPU_MOE_MT_MAX];
+    __shared__ uint32_t s_ebits[4];
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    if (tid < 4) s_ebits[tid] = 0;
+    __syncthreads();
     if (w < n) {
         int32_t* gl = glist + 32 * w;
         const int e = (lane < 8) ? ids[8 * w + lane] : 0;
@@ -200,6 +203,8 @@ __global__ void __launch_bounds__(kThreads) cpu_moe_post_cache_multi_kernel(
             const int j = __popc(gmask & ((1u << lane) - 1u));
             gl[1 + j] = c;
             gl[9 + j] = lane;
+        } else if (lane < 8) {
+            atomicOr(&s_ebits[e >> 5], 1u << (e & 31));
         }
         if (lane < 8) glist[kGcodeOff + 8 * w + lane] = c;  // -1: a CPU slot
         if (lane < 8 && hist_l) atomicAdd(hist_l + e, 1u);
@@ -214,8 +219,17 @@ __global__ void __launch_bounds__(kThreads) cpu_moe_post_cache_multi_kernel(
     }
     __syncthreads();
     uint32_t any = 0;
-    for (int t = 0; t < n; ++t) any |= s_mask[t];
-    if (tid == 0) glist[32 * CPU_MOE_MT_MAX] = any ? 1 : 0;
+    int32_t total_cpu_slots = 0;
+    for (int t = 0; t < n; ++t) {
+        any |= s_mask[t];
+        total_cpu_slots += __popc(s_mask[t]);
+    }
+    if (tid == 0) {
+        glist[32 * CPU_MOE_MT_MAX] = total_cpu_slots;
+        const int32_t distinct_cpu = __popc(s_ebits[0]) + __popc(s_ebits[1]) + __popc(s_ebits[2]) + __popc(s_ebits[3]);
+        // Gate l2_prefetch_kernel (< 2 skips): fire only when >= 3 distinct CPU experts are queued so prefetch overlaps CPU wait.
+        glist[32 * CPU_MOE_MT_MAX + 1] = distinct_cpu > 0 ? (distinct_cpu - 1) : 0;
+    }
     if (!any) return;
     for (int i = tid; i < n * (kHidden / 8); i += kThreads) {
         const int t = i / (kHidden / 8), j = i % (kHidden / 8);
@@ -244,31 +258,60 @@ __global__ void __launch_bounds__(kThreads) cpu_moe_post_cache_multi_kernel(
 }
 
 // After cpu_moe_post_cache_multi_kernel and the GPU slots of every token: wait for the CPU (if posted), then out[t] +=
-// mt_y[t] for each token t that had CPU slots.
-__global__ void __launch_bounds__(kThreads) cpu_moe_wait_add_multi_kernel(
-    CpuMoeShared* sh, const uint32_t* seq_ctr, float* __restrict__ out, int32_t* err, const int32_t* glist, int n) {
-    if (glist[32 * CPU_MOE_MT_MAX] == 0) return;
-    if (threadIdx.x == 0) {
-        const uint32_t s = *seq_ctr;
-        const uint64_t t0 = global_timer_ns();
-        while (ld_acquire_sys_u32(&sh->resp_seq) != s) {
-            if (global_timer_ns() - t0 > kTimeoutNs) {
-                atomicExch(err, 1);
-                break;
+// mt_y[t] for each token t that had CPU slots, and optionally apply the rank-1 uncensor projection (udir != nullptr)
+// in the exact 18-warp (576-thread) reduction order of dir_project_kernel (bit-identical, removes 48 launches/pass).
+constexpr int kWaitMultiThreads = 576;
+__global__ void __launch_bounds__(kWaitMultiThreads) cpu_moe_wait_add_multi_kernel(
+    CpuMoeShared* sh, const uint32_t* seq_ctr, float* __restrict__ out, int32_t* err, const int32_t* glist, int n,
+    const float* __restrict__ udir) {
+    const int posted = glist[32 * CPU_MOE_MT_MAX];
+    if (posted == 0 && udir == nullptr) return;
+    if (posted != 0) {
+        if (threadIdx.x == 0) {
+            const uint32_t s = *seq_ctr;
+            const uint64_t t0 = global_timer_ns();
+            while (ld_acquire_sys_u32(&sh->resp_seq) != s) {
+                if (global_timer_ns() - t0 > kTimeoutNs) {
+                    atomicExch(err, 1);
+                    break;
+                }
             }
         }
+        __syncthreads();
     }
-    __syncthreads();
+    const int tid = threadIdx.x;  // 0..575, 1 float4 per thread (576 * 4 = 2304 = kHidden)
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float sm[18];
+    __shared__ float s_dot;
+    float4 dv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (udir) dv = __ldg(reinterpret_cast<const float4*>(udir) + tid);
     for (int t = 0; t < n; ++t) {
-        if (glist[32 * t + 17] == 0) continue;
-        const float4* ys = reinterpret_cast<const float4*>(sh->mt_y[t]);
+        const bool has_cpu = (posted != 0) && (glist[32 * t + 17] != 0);
+        if (!has_cpu && !udir) continue;
         float4* od = reinterpret_cast<float4*>(out + (size_t)t * kHidden);
-        for (int i = threadIdx.x; i < kHidden / 4; i += kThreads) {
-            const float4 c = __ldcv(ys + i);
-            float4 g = od[i];
-            g.x += c.x; g.y += c.y; g.z += c.z; g.w += c.w;
-            od[i] = g;
+        float4 v = od[tid];
+        if (has_cpu) {
+            const float4 c = __ldcv(reinterpret_cast<const float4*>(sh->mt_y[t]) + tid);
+            v.x += c.x; v.y += c.y; v.z += c.z; v.w += c.w;
         }
+        if (udir) {
+            float part = fmaf(v.x, dv.x, fmaf(v.y, dv.y, fmaf(v.z, dv.z, v.w * dv.w)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) part += __shfl_xor_sync(0xffffffffu, part, off);
+            if (lane == 0) sm[warp] = part;
+            __syncthreads();
+            if (warp == 0) {
+                float tot = (lane < 18) ? sm[lane] : 0.0f;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
+                if (lane == 0) s_dot = tot;
+            }
+            __syncthreads();
+            const float k = s_dot;
+            v = make_float4(v.x - k * dv.x, v.y - k * dv.y, v.z - k * dv.z, v.w - k * dv.w);
+        }
+        od[tid] = v;
     }
 }
 
@@ -420,7 +463,7 @@ extern "C" void squid_launch_cpu_moe_post_cache_multi(
 }
 
 extern "C" void squid_launch_cpu_moe_wait_add_multi(void* shared_dev, const uint32_t* seq_ctr, float* out, int32_t* err,
-                                                    const int32_t* glist, int32_t n, void* stream) {
-    cpu_moe_wait_add_multi_kernel<<<1, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<CpuMoeShared*>(shared_dev), seq_ctr, out, err, glist, n);
+                                                    const int32_t* glist, int32_t n, const float* udir, void* stream) {
+    cpu_moe_wait_add_multi_kernel<<<1, kWaitMultiThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<CpuMoeShared*>(shared_dev), seq_ctr, out, err, glist, n, udir);
 }

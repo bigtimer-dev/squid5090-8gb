@@ -455,6 +455,7 @@ dspark_base_logits_nvfp4_kernel(
     float gscale,
     const __half* __restrict__ normed_h, // [K_CONST, HIDDEN]
     const float* __restrict__ fold_b,    // [V]
+    const int32_t* __restrict__ vocab_ids, // optional [V] -> row in full unembed (nullptr = identity)
     float* __restrict__ out_base,        // [K_CONST, V]
     int V) {
     __shared__ __half s_xh[K_CONST * HIDDEN];
@@ -469,8 +470,9 @@ dspark_base_logits_nvfp4_kernel(
     int total_r = gridDim.x * 16;
 
     for (int row = global_r; row < V; row += total_r) {
-        const uint2* wr = reinterpret_cast<const uint2*>(w_data + (size_t)row * (HIDDEN >> 1));
-        const uint8_t* sr = w_scales + (size_t)row * (HIDDEN >> 4);
+        int src_row = vocab_ids ? __ldg(vocab_ids + row) : row;
+        const uint2* wr = reinterpret_cast<const uint2*>(w_data + (size_t)src_row * (HIDDEN >> 1));
+        const uint8_t* sr = w_scales + (size_t)src_row * (HIDDEN >> 4);
         float acc[K_CONST];
         #pragma unroll
         for (int k = 0; k < K_CONST; ++k) acc[k] = 0.0f;
@@ -514,6 +516,7 @@ dspark_base_logits_nvfp4_mma_kernel(
     float gscale,
     const __half* __restrict__ normed_h, // [K_CONST, HIDDEN]
     const float* __restrict__ fold_b,    // [V]
+    const int32_t* __restrict__ vocab_ids, // optional [V] -> row in full unembed (nullptr = identity)
     float* __restrict__ out_base,        // [K_CONST, V]
     int V, uint32_t zero) {
     constexpr int SPLITK = 6;
@@ -580,6 +583,8 @@ dspark_base_logits_nvfp4_mma_kernel(
         int r0 = tile * 16;
         int ra = r0 + g, rb = r0 + g + 8;
         bool la = (ra < V), lb = (rb < V);
+        int src_ra = (la && vocab_ids) ? __ldg(vocab_ids + ra) : ra;
+        int src_rb = (lb && vocab_ids) ? __ldg(vocab_ids + rb) : rb;
 
         uint4 aq[U], bq[U];
         uint16_t as[U], bs[U];
@@ -587,12 +592,12 @@ dspark_base_logits_nvfp4_mma_kernel(
         for (int u = 0; u < U; ++u) {
             int c = c_base + 4 * u;
             if (la) {
-                aq[u] = ld_stream_u4(w_data + (size_t)ra * CB + (size_t)c * 16);
-                as[u] = ld_scale_u16(w_scales + (size_t)ra * SB + (size_t)c * 2);
+                aq[u] = ld_stream_u4(w_data + (size_t)src_ra * CB + (size_t)c * 16);
+                as[u] = ld_scale_u16(w_scales + (size_t)src_ra * SB + (size_t)c * 2);
             } else { aq[u] = make_uint4(0, 0, 0, 0); as[u] = 0; }
             if (lb) {
-                bq[u] = ld_stream_u4(w_data + (size_t)rb * CB + (size_t)c * 16);
-                bs[u] = ld_scale_u16(w_scales + (size_t)rb * SB + (size_t)c * 2);
+                bq[u] = ld_stream_u4(w_data + (size_t)src_rb * CB + (size_t)c * 16);
+                bs[u] = ld_scale_u16(w_scales + (size_t)src_rb * SB + (size_t)c * 2);
             } else { bq[u] = make_uint4(0, 0, 0, 0); bs[u] = 0; }
         }
         uint32_t dep = 0;
@@ -963,14 +968,16 @@ void launch_dspark_draft(
         const auto* wd = static_cast<const uint8_t*>(dw.unembed_draft.data);
         const auto* ws_sc = dw.unembed_draft.scales;
         float gs = dw.unembed_draft.global_scale;
+        // When unembed_draft shares the full unembed (rows > Vd), index via draft_vocab_ids (0 extra VRAM!).
+        const int32_t* vids = (dw.draft_vocab_ids && dw.unembed_draft.rows > Vd) ? dw.draft_vocab_ids : nullptr;
         switch (num_drafts) {
-            case 1: dspark_base_logits_nvfp4_kernel<1><<<DSPARK_UNEMBED_BLOCKS, 256, 0, stream>>>(wd, ws_sc, gs, normed_h, dw.fold_b, base_logits, Vd); break;
-            case 2: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<2>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, base_logits, Vd, 0u); break;
-            case 3: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<3>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, base_logits, Vd, 0u); break;
-            case 4: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<4>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, base_logits, Vd, 0u); break;
-            case 5: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<5>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, base_logits, Vd, 0u); break;
-            case 6: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<6>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, base_logits, Vd, 0u); break;
-            case 7: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<7>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, base_logits, Vd, 0u); break;
+            case 1: dspark_base_logits_nvfp4_kernel<1><<<DSPARK_UNEMBED_BLOCKS, 256, 0, stream>>>(wd, ws_sc, gs, normed_h, dw.fold_b, vids, base_logits, Vd); break;
+            case 2: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<2>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, vids, base_logits, Vd, 0u); break;
+            case 3: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<3>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, vids, base_logits, Vd, 0u); break;
+            case 4: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<4>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, vids, base_logits, Vd, 0u); break;
+            case 5: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<5>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, vids, base_logits, Vd, 0u); break;
+            case 6: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<6>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, vids, base_logits, Vd, 0u); break;
+            case 7: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<7>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, normed_h, dw.fold_b, vids, base_logits, Vd, 0u); break;
         }
     } else if (dw.unembed_draft.kind != WeightKind::BF16) {
         launch_linear_h(dw.unembed_draft, normed_h, base_logits, num_drafts, false, stream);
