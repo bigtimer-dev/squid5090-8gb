@@ -120,7 +120,7 @@ const PromptLookupIndex = struct {
 };
 
 const prefix_checkpoint_count: usize = 4;
-const side_shield_max_tokens: u32 = 4096;
+const side_shield_max_tokens: u32 = 16384;
 /// A side request is shielded only if its prompt leaves at least this much room for the reply inside the shield.
 const side_min_reply_tokens: u32 = 512;
 const prefill_batch_max: u32 = 2048;
@@ -169,6 +169,7 @@ const PrefixCache = struct {
     session_use_mtp: bool = false,
     gpu_live_at_pos: i32 = -1,
     checkpoints: [prefix_checkpoint_count]LocalStateCheckpoint = @splat(.{}),
+    side_shield_max_tokens: u32 = 0,
     side_shield_buf: []u8 = &.{},
 };
 
@@ -2165,16 +2166,18 @@ pub const Engine = struct {
     }
 
     /// Allocate static host-RAM prefix KV cache (zero extra VRAM, zero malloc per request).
-    /// Stores 4 local-state+ring checkpoints (~193 MiB each) + a 4K-token global-KV side-request shield.
+    /// Stores 4 local-state+ring checkpoints (~193 MiB each) + up to a 16K-token global-KV side-request shield.
     pub fn enable_prefix_cache(self: *Engine) void {
         tiger.assert(self.weights != null);
         if (self.prefix_cache.enabled) return;
 
+        const shield_max: u32 = @min(side_shield_max_tokens, self.context_tokens_max);
         const local_bytes: usize = self.compute_local_state_bytes();
-        const shield_bytes: usize = self.compute_global_kv_prefix_bytes(side_shield_max_tokens);
+        const shield_bytes: usize = self.compute_global_kv_prefix_bytes(shield_max);
         tiger.assert(local_bytes > 0 and shield_bytes > 0);
 
         self.prefix_cache.local_state_bytes = local_bytes;
+        self.prefix_cache.side_shield_max_tokens = shield_max;
         self.prefix_cache.session_tokens = tiger.alloc_host_zeroed(i32, self.context_tokens_max);
         for (&self.prefix_cache.checkpoints) |*ckpt| {
             ckpt.data = tiger.alloc_host_zeroed(u8, local_bytes);
@@ -2189,7 +2192,7 @@ pub const Engine = struct {
         const host_mib: f64 = @as(f64, @floatFromInt(local_bytes * prefix_checkpoint_count + shield_bytes + self.context_tokens_max * 4)) / (1024.0 * 1024.0);
         tiger.print_stdout(
             "[cache] Prefix KV cache enabled ({d} checkpoints + {d}-tok side-request shield, host RAM={d:.1} MiB, extra VRAM=0.0 MiB)\n",
-            .{ prefix_checkpoint_count, side_shield_max_tokens, host_mib },
+            .{ prefix_checkpoint_count, shield_max, host_mib },
         );
     }
 
@@ -2355,7 +2358,7 @@ pub const Engine = struct {
     }
 
     fn copy_global_kv_shield(self: *Engine, token_count: u32, save_d2h: bool) void {
-        tiger.assert(self.prefix_cache.enabled and token_count > 0 and token_count <= side_shield_max_tokens);
+        tiger.assert(self.prefix_cache.enabled and token_count > 0 and token_count <= self.prefix_cache.side_shield_max_tokens);
         const buf = self.prefix_cache.side_shield_buf;
         const sz = global_kv_bytes_for_tokens(self.kv_format, token_count);
         var off: usize = 0;
@@ -2488,10 +2491,15 @@ pub const Engine = struct {
             // Fork: shield whenever the side *prompt* fits. Clients such as OpenCode send title requests with a large
             // max_tokens (the model's output limit) that stop after ~100 tokens; the defer below drops the session only
             // if the reply really ran past the shielded prefix.
-            const side_need: u32 = prompt_len + max_new_tokens + 16;
-            const side_prompt_fits: bool = prompt_len + side_min_reply_tokens + 16 <= side_shield_max_tokens;
+            const shield_max: u32 = self.prefix_cache.side_shield_max_tokens;
+            // A final speculative step can advance current_position up to (mtp_block_size_max - 1) past max_new_tokens,
+            // and the defer check adds another (16 + mtp_block_size_max); pad side_need by both so hitting max_tokens
+            // never falsely drops the shielded session.
+            const side_pad: u32 = 16 + 2 * constants.mtp_block_size_max;
+            const side_need: u32 = prompt_len + max_new_tokens + side_pad;
+            const side_prompt_fits: bool = prompt_len + side_min_reply_tokens + side_pad <= shield_max and prompt_len * 2 <= self.prefix_cache.session_len;
             if (self.prefix_cache.session_len >= 1024 and common < 512 and side_prompt_fits) {
-                shield_tokens = @min(self.prefix_cache.session_len, @min(side_need, side_shield_max_tokens));
+                shield_tokens = @min(self.prefix_cache.session_len, @min(side_need, shield_max));
                 self.copy_global_kv_shield(shield_tokens, true);
                 self.reset();
             } else if (common > 0 and use_mtp == self.prefix_cache.session_use_mtp) {
