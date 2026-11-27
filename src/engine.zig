@@ -245,6 +245,7 @@ pub const Engine = struct {
     // stage_lend_end takes them back before anything else writes them; the decode cache then re-uploads them.
     stage_lend_on: bool = true,
     stage_lent: u32 = 0,
+    prefill_guard_hi: u32 = 0, // floor KV position guarded during per-chunk tail lending (cached prefix or shielded session)
     dcache_tail_evicts: u64 = 0,
     dcache_tail_check: bool = false,
     // SQUID_DECODE_CACHE_DEMOTE=k: the k coldest experts (by the prior) of the VRAM-resident layers are computed by the
@@ -2461,7 +2462,6 @@ pub const Engine = struct {
             stats.image_error = true;
             return stats;
         }
-        self.reset_decode_cache_session(@max(prompt_len, self.prefix_cache.session_len));
 
         // Upload per-request sampling config to device (zero CUDA graph rebuild!).
         const cfg_h: cuda.CSampleConfig = .{
@@ -2545,6 +2545,12 @@ pub const Engine = struct {
             }
             self.prefix_cache.gpu_live_at_pos = -1;
         };
+
+        // Guard only KV positions that are already live (cached prefix or shielded session) so earlier prefill
+        // chunks can borrow idle KV-tail VRAM up to each chunk's end; prefill_chunk_batched / tail paths guard progressively.
+        const guard_base: u32 = if (shield_tokens > 0) self.prefix_cache.session_len else start_pos;
+        self.prefill_guard_hi = guard_base;
+        self.reset_decode_cache_session(guard_base);
 
         // --- IMAGES: embeddings for those the prefill reaches (cached, or the encoder runs in the prefill buffers) ---
         if (self.images.len > 0) {
@@ -3071,6 +3077,8 @@ pub const Engine = struct {
             self.prefill_chunk_batched(prompt, i, chunk, use_mtp);
             i += chunk;
         }
+        self.stage_lend_end();
+        if (self.dcache_tail_on > 0) self.dcache_tail_guard(@max(end_i, self.prefill_guard_hi));
         if (self.use_graphs and end_i - i >= constants.mtp_block_size_max and !self.images_overlap(i, end_i - i)) {
             const pgraph = self.prefill_b8_graph_exec[if (use_mtp) 1 else 0].?;
             tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_pos), @ptrCast(&self.current_position), @sizeOf(i32), self.stream));
@@ -3115,6 +3123,8 @@ pub const Engine = struct {
             self.prefill_chunk_batched(prompt, i, chunk, use_mtp);
             i += chunk;
         }
+        self.stage_lend_end();
+        if (self.dcache_tail_on > 0) self.dcache_tail_guard(@max(prompt_len, self.prefill_guard_hi));
         if (cpu_tail) return self.prefill_tail_cpu(prompt, i, prompt_len, use_mtp);
         if (self.use_graphs and prompt_len - i > constants.mtp_block_size_max and !self.images_overlap(i, prompt_len - i)) {
             const pgraph = self.prefill_b8_graph_exec[if (use_mtp) 1 else 0].?;
@@ -3192,6 +3202,10 @@ pub const Engine = struct {
         self.dcache_fill_join(); // ensure no lazy upload is still writing bank A / holes / tails on aux_stream
         self.dcache_holes_restore();
         self.dcache_valid = false;
+        if (self.dcache_tail_on > 0) {
+            const need_hi: u32 = @max(start_i + chunk_len, self.prefill_guard_hi);
+            if (self.dcache_tail_count(need_hi) < self.dcache_tail_on) self.dcache_tail_guard(need_hi);
+        }
         self.stage_lend(chunk_len);
         if (self.stage_lent > 0) tiger.assert(@as(u64, start_i) + chunk_len + self.dcache_tail_margin <= self.dcache_tail_pos[self.stage_lent - 1]);
         const w = self.weights.?;
