@@ -2,6 +2,8 @@
 
 **A single-binary, zero-Python Zig + CUDA inference engine and OpenAI-compatible API server for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) / [`Ex0bit/Inkblot-2-mini`](https://huggingface.co/Ex0bit/Inkblot-2-mini) at 128K context on an 8 GB laptop GPU.** Forked from [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) (based on `3ee093c`), built and benchmarked on an MSI Thin A15 AI B8VF (Ryzen 9 8945HS, RTX 4060 Laptop GPU `sm_89` 8 GB VRAM, 32 GB DDR5).
 
+![squid5090-8gb RTX 4060 Laptop Optimization & Refinement Benchmarks](assets/benchmark-4060-8gb.png)
+
 ## Target laptop specs
 
 This fork and its default tuning target this exact laptop hardware (any similar x86-64 AVX-512 + 8 GB NVIDIA GPU laptop works with the same setup):
