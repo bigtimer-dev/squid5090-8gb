@@ -61,6 +61,7 @@ pub const AblationWeights = struct {
 
 pub const ModelWeights = struct {
     mode: constants.QuantMode = .nvfp4,
+    fingerprint: u64 = 0,
     arena: vram_arena.VRAMArena = .{},
     pinned_host_embed: ?*anyopaque = null,
     pinned_host_markov_w1: ?*anyopaque = null,
@@ -188,6 +189,19 @@ pub const ModelWeights = struct {
         const env_mtp_bf16 = tiger.getenv("SQUID_MTP_BF16");
         const force_mtp_bf16: bool = (env_mtp_bf16 != null and env_mtp_bf16.?[0] == '1');
         const mtp_kind: constants.WeightKind = if (quant_mode == .exact or force_mtp_bf16) .bf16 else .nvfp4;
+
+        // Content fingerprint of loaded checkpoint + quant + adapters (for persistent prefix KV cache safety).
+        var fp: u64 = 14695981039346656037;
+        fp = tiger.hash_update_u64(fp, @intFromEnum(quant_mode));
+        fp = tiger.hash_update_u64(fp, @intFromEnum(mtp_kind));
+        fp = tiger.hash_update_u64(fp, @intFromBool(has_mtp));
+        fp = tiger.hash_update_u64(fp, @intFromBool(has_ablation));
+        fp = tiger.hash_update_u64(fp, @intFromBool(has_uncensor));
+        fp = hash_safetensors_fingerprint(fp, &sf_main, true);
+        if (has_mtp) fp = hash_safetensors_fingerprint(fp, &sf_mtp, false);
+        if (has_ablation) fp = hash_safetensors_fingerprint(fp, &sf_abl, false);
+        if (has_uncensor) fp = hash_safetensors_fingerprint(fp, &sf_unc, false);
+        self.fingerprint = fp;
 
         // Check optional pruned draft vocab file before Pass 1 so VRAM byte accounting is exact!
         var draft_vocab_host: []i32 = &.{};
@@ -1379,4 +1393,50 @@ fn compute_total_vram_bytes(
     }
 
     return total;
+}
+
+fn hash_safetensors_fingerprint(seed: u64, sf: *const safetensors.SafetensorsFile, is_main: bool) u64 {
+    const base = sf.mapped_ptr orelse return seed;
+    var h: u64 = tiger.hash_update_u64(seed, sf.file_bytes);
+    h = tiger.hash_update_u64(h, sf.header_bytes);
+    h = tiger.hash_update_u64(h, sf.tensor_count);
+    const hdr_len: usize = @intCast(sf.header_bytes);
+    h = tiger.hash_update_bytes(h, base[8 .. 8 + hdr_len]);
+
+    // Small adapter/ablation files (<= 4 MiB): hash the entire data section.
+    if (sf.file_bytes <= 4 * 1024 * 1024) {
+        const data_off: usize = @intCast(sf.data_base_offset);
+        const total_len: usize = @intCast(sf.file_bytes);
+        if (total_len > data_off) {
+            h = tiger.hash_update_bytes(h, base[data_off..total_len]);
+        }
+        return h;
+    }
+
+    // Large checkpoints: hash head + tail of embed table (catches baked uncensor edits)
+    // and head of up to 128 evenly-spaced tensors (catches Inkblot's BF16/FP32 edits).
+    if (is_main) {
+        if (sf.lookup_optional("model.llm.embed.weight")) |ei| {
+            const off: usize = @intCast(sf.data_base_offset + ei.data_offset);
+            const len: usize = @intCast(ei.byte_length);
+            const head: usize = @min(len, 4096);
+            h = tiger.hash_update_bytes(h, base[off .. off + head]);
+            if (len > head) {
+                const tail: usize = @min(len - head, 4096);
+                h = tiger.hash_update_bytes(h, base[off + len - tail .. off + len]);
+            }
+        }
+    }
+    const n: usize = sf.tensor_count;
+    const step: usize = if (n > 128) (n / 128) else 1;
+    var idx: usize = 0;
+    while (idx < n) : (idx += step) {
+        const ti = sf.tensors[idx];
+        const off: usize = @intCast(sf.data_base_offset + ti.data_offset);
+        const take: usize = @intCast(@min(ti.byte_length, 64));
+        if (take > 0 and off + take <= sf.file_bytes) {
+            h = tiger.hash_update_bytes(h, base[off .. off + take]);
+        }
+    }
+    return h;
 }

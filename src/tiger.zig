@@ -58,12 +58,22 @@ pub inline fn max_i32(a: i32, b: i32) i32 {
 
 /// FNV-1a 64-bit hash for flat static open-addressed tables.
 pub inline fn hash_bytes_u64(bytes: []const u8) u64 {
-    var hash: u64 = 14695981039346656037;
+    return hash_update_bytes(14695981039346656037, bytes);
+}
+
+pub inline fn hash_update_bytes(seed: u64, bytes: []const u8) u64 {
+    var hash: u64 = seed;
     for (bytes) |byte| {
         hash ^= @as(u64, byte);
         hash *%= 1099511628211;
     }
     return if (hash == 0) 1 else hash;
+}
+
+pub inline fn hash_update_u64(seed: u64, value: u64) u64 {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, value, .little);
+    return hash_update_bytes(seed, &buf);
 }
 
 /// SplitMix64 mixer for 64-bit integer keys (e.g., BPE token pairs).
@@ -96,6 +106,10 @@ comptime {
 }
 
 pub const O_RDONLY: i32 = 0;
+pub const O_WRONLY: i32 = 1;
+pub const O_RDWR: i32 = 2;
+pub const O_CREAT: i32 = 0o100;
+pub const O_TRUNC: i32 = 0o1000;
 pub const SEEK_SET: i32 = 0;
 pub const SEEK_END: i32 = 2;
 pub const PROT_READ: i32 = 1;
@@ -112,7 +126,9 @@ pub const SO_REUSEADDR: i32 = 2;
 pub const IPPROTO_TCP: i32 = 6;
 pub const TCP_NODELAY: i32 = 1;
 pub const MSG_NOSIGNAL: i32 = 0x4000;
+pub const ENOENT: i32 = 2;
 pub const EINTR: i32 = 4;
+pub const EEXIST: i32 = 17;
 
 pub const SIGINT: i32 = 2;
 pub const SIGPIPE: i32 = 13;
@@ -128,6 +144,9 @@ pub extern "c" fn pread(fd: i32, buffer: [*]u8, count: usize, offset: i64) isize
 pub const O_DIRECT: i32 = 0o40000;
 pub extern "c" fn write(fd: i32, buffer: [*]const u8, count: usize) isize;
 pub extern "c" fn lseek(fd: i32, offset: i64, whence: i32) i64;
+pub extern "c" fn mkdir(pathname: [*:0]const u8, mode: u32) i32;
+pub extern "c" fn rename(oldpath: [*:0]const u8, newpath: [*:0]const u8) i32;
+pub extern "c" fn unlink(pathname: [*:0]const u8) i32;
 pub extern "c" fn mmap(addr: ?*anyopaque, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) *anyopaque;
 pub extern "c" fn munmap(addr: *anyopaque, length: usize) i32;
 pub extern "c" fn malloc(size: usize) ?*anyopaque;
@@ -287,18 +306,37 @@ pub const ByteWriter = struct {
 };
 
 pub fn write_fd_all(fd: i32, bytes: []const u8) void {
+    _ = write_fd_exact(fd, bytes);
+}
+
+pub fn write_fd_exact(fd: i32, bytes: []const u8) bool {
     assert(fd >= 0);
     var sent: usize = 0;
-    const iterations_max: usize = bytes.len + 64;
-    var iteration: usize = 0;
-    while (sent < bytes.len and iteration < iterations_max) : (iteration += 1) {
-        const written: isize = write(fd, bytes[sent..].ptr, bytes.len - sent);
+    while (sent < bytes.len) {
+        const chunk: usize = @min(bytes.len - sent, 1 << 30); // Linux write() caps at ~2 GiB
+        const written: isize = write(fd, bytes[sent..].ptr, chunk);
         if (written <= 0) {
             if (written < 0 and get_errno() == EINTR) continue;
-            return;
+            return false;
         }
         sent += @intCast(written);
     }
+    return true;
+}
+
+pub fn read_fd_exact(fd: i32, bytes: []u8) bool {
+    assert(fd >= 0);
+    var got: usize = 0;
+    while (got < bytes.len) {
+        const chunk: usize = @min(bytes.len - got, 1 << 30);
+        const n: isize = read(fd, bytes[got..].ptr, chunk);
+        if (n <= 0) {
+            if (n < 0 and get_errno() == EINTR) continue;
+            return false;
+        }
+        got += @intCast(n);
+    }
+    return true;
 }
 
 pub fn print_stdout(comptime fmt: []const u8, args: anytype) void {

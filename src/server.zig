@@ -46,6 +46,8 @@ pub const ServerConfig = struct {
     context_tokens_max: u32 = 65536,
     raw_thinking: bool = false,
     keep_history_thinking: bool = false,
+    cache_dir: []const u8 = "",
+    disable_prefix_disk: bool = false,
 };
 
 const StopList = struct {
@@ -360,7 +362,7 @@ pub fn run_openai_server(
     }
 
     g_listen_fd = listen_fd;
-    engine.enable_prefix_cache();
+    engine.enable_prefix_cache_with_options(config.cache_dir, config.disable_prefix_disk);
     var buffers = ServerBuffers.init();
     defer buffers.deinit();
 
@@ -388,6 +390,7 @@ pub fn run_openai_server(
     const rem_fd = g_listen_fd;
     g_listen_fd = -1;
     if (rem_fd >= 0) _ = tiger.close(rem_fd);
+    engine.flush_prefix_store();
     tiger.print_stdout("[server] Shutdown complete.\n", .{});
     return 0;
 }
