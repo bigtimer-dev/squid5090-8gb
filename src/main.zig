@@ -56,6 +56,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var keep_history_thinking: bool = false;
     var has_tokens_arg: bool = false;
     var image_path: []const u8 = "";
+    var cache_dir: []const u8 = "";
+    var disable_prefix_disk: bool = false;
 
     var arg_i: usize = 3;
     while (arg_i < argv.len) : (arg_i += 1) {
@@ -141,6 +143,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             raw_thinking = true;
         } else if (std.mem.eql(u8, arg, "--keep-history-thinking")) {
             keep_history_thinking = true;
+        } else if (std.mem.eql(u8, arg, "--cache-dir") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            cache_dir = std.mem.span(argv[arg_i]);
+        } else if (std.mem.eql(u8, arg, "--no-prefix-disk")) {
+            disable_prefix_disk = true;
         }
     }
 
@@ -281,6 +288,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .context_tokens_max = ctx,
             .raw_thinking = raw_thinking,
             .keep_history_thinking = keep_history_thinking,
+            .cache_dir = cache_dir,
+            .disable_prefix_disk = disable_prefix_disk,
         });
     }
 
@@ -510,7 +519,7 @@ fn print_usage() void {
     tiger.write_fd_all(2,
         "squid5090 — TigerStyle Zig + Blackwell CUDA Inference Engine & OpenAI Server for Inkling-2-Mini\n\n" ++
             "Usage:\n" ++
-            "  squid5090 serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv auto|bf16|fp8|q4] [--ctx 65536] [--mtp 7] [--spec-threshold 0.80] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--uncensor PATH] [--model-name inkling-2-mini] [--effort none] [--api-key KEY]\n" ++
+            "  squid5090 serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv auto|bf16|fp8|q4] [--ctx 65536] [--mtp 7] [--spec-threshold 0.80] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--uncensor PATH] [--model-name inkling-2-mini] [--effort none] [--api-key KEY] [--cache-dir PATH] [--no-prefix-disk]\n" ++
             "  squid5090 generate <model_dir> (--prompt TEXT | --tokens CSV | --tokens-file PATH) [--mode nvfp4] [--kv auto] [--mtp 7] [--spec-threshold 0.80] [--temp 0.0] [--top-p 0.95] [--top-k 0] [--seed N] [--ablation PATH] [--uncensor PATH] [--max-tokens 512] [--ctx 8192]\n" ++
             "  squid5090 bench    <model_dir> (--prompt TEXT | --tokens CSV) [--mode nvfp4] [--kv auto] [--mtp 7] [--spec-threshold 0.80] [--ablation PATH] [--uncensor PATH] [--max-tokens 512] [--runs 6] [--ctx 8192]\n" ++
             "  squid5090 longctx  <model_dir> [--mode nvfp4] [--kv fp8|q4|bf16] [--ctx 1048576]\n" ++

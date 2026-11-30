@@ -9,6 +9,7 @@ const tiger = @import("tiger.zig");
 const vram_arena = @import("vram_arena.zig");
 const weights_mod = @import("weights.zig");
 const vision_mod = @import("vision.zig");
+const prefix_store_mod = @import("prefix_store.zig");
 
 pub const TokenCallbackFn = *const fn (context: *anyopaque, token_id: i32) bool;
 
@@ -171,6 +172,9 @@ const PrefixCache = struct {
     checkpoints: [prefix_checkpoint_count]LocalStateCheckpoint = @splat(.{}),
     side_shield_max_tokens: u32 = 0,
     side_shield_buf: []u8 = &.{},
+    store: prefix_store_mod.PrefixStore = .{},
+    active_store_id: u64 = 0,
+    last_persisted_len: u32 = 0,
 };
 
 pub const Engine = struct {
@@ -2166,8 +2170,13 @@ pub const Engine = struct {
     }
 
     /// Allocate static host-RAM prefix KV cache (zero extra VRAM, zero malloc per request).
-    /// Stores 4 local-state+ring checkpoints (~193 MiB each) + up to a 16K-token global-KV side-request shield.
+    /// Stores 4 local-state+ring checkpoints (~157 MiB each) + up to a 16K-token global-KV side-request shield
+    /// + multi-slot RAM/disk PrefixStore for shared system prompts, thread switching, and restart persistence.
     pub fn enable_prefix_cache(self: *Engine) void {
+        self.enable_prefix_cache_with_options("", false);
+    }
+
+    pub fn enable_prefix_cache_with_options(self: *Engine, cache_dir: []const u8, disable_disk: bool) void {
         tiger.assert(self.weights != null);
         if (self.prefix_cache.enabled) return;
 
@@ -2187,6 +2196,8 @@ pub const Engine = struct {
         self.prefix_cache.side_shield_buf = tiger.alloc_host_zeroed(u8, shield_bytes);
         self.prefix_cache.session_len = 0;
         self.prefix_cache.gpu_live_at_pos = -1;
+        self.prefix_cache.active_store_id = 0;
+        self.prefix_cache.last_persisted_len = 0;
         self.prefix_cache.enabled = true;
 
         const host_mib: f64 = @as(f64, @floatFromInt(local_bytes * prefix_checkpoint_count + shield_bytes + self.context_tokens_max * 4)) / (1024.0 * 1024.0);
@@ -2194,16 +2205,69 @@ pub const Engine = struct {
             "[cache] Prefix KV cache enabled ({d} checkpoints + {d}-tok side-request shield, host RAM={d:.1} MiB, extra VRAM=0.0 MiB)\n",
             .{ prefix_checkpoint_count, shield_max, host_mib },
         );
+
+        const fp: u64 = self.compute_prefix_fingerprint();
+        self.prefix_cache.store.init(
+            cache_dir,
+            disable_disk,
+            fp,
+            local_bytes,
+            self.context_tokens_max,
+            expected_global_kv_bytes_cb,
+            @ptrCast(self),
+        );
+    }
+
+    fn expected_global_kv_bytes_cb(ctx: *const anyopaque, token_count: u32) usize {
+        const self: *const Engine = @ptrCast(@alignCast(ctx));
+        return self.compute_global_kv_prefix_bytes(token_count);
+    }
+
+    fn compute_prefix_fingerprint(self: *const Engine) u64 {
+        const w = self.weights.?;
+        var h: u64 = tiger.hash_update_u64(14695981039346656037, w.fingerprint);
+        h = tiger.hash_update_u64(h, @intFromEnum(self.kv_format));
+        h = tiger.hash_update_u64(h, @intFromEnum(self.local_kv_format));
+        h = tiger.hash_update_u64(h, @intFromBool(self.ds_f_ring != null));
+        h = tiger.hash_update_u64(h, self.prefix_cache.local_state_bytes);
+        h = tiger.hash_update_u64(h, constants.hidden_dim);
+        h = tiger.hash_update_u64(h, constants.layer_count);
+        h = tiger.hash_update_u64(h, constants.visit_count);
+        h = tiger.hash_update_u64(h, constants.kv_dim);
+        h = tiger.hash_update_u64(h, constants.swa_window_tokens);
+        h = tiger.hash_update_u64(h, constants.sconv_ring_slots);
+        var vi: u32 = 0;
+        while (vi < constants.visit_count) : (vi += 1) {
+            if (!self.schedule[vi].is_global) {
+                h = tiger.hash_update_u64(h, @intCast(self.kv_cap[vi]));
+            }
+        }
+        if (self.ds_f_ring != null) {
+            var ml: u32 = 0;
+            while (ml < constants.mtp_layer_count) : (ml += 1) {
+                if (constants.is_mtp_local_layer(ml)) {
+                    h = tiger.hash_update_u64(h, @intCast(self.ds_kv_cap[ml]));
+                }
+            }
+        }
+        return h;
     }
 
     fn deinit_prefix_cache(self: *Engine) void {
         if (!self.prefix_cache.enabled) return;
+        self.prefix_cache.store.deinit();
         if (self.prefix_cache.session_tokens.len > 0) tiger.free_host_slice(i32, self.prefix_cache.session_tokens);
         for (&self.prefix_cache.checkpoints) |*ckpt| {
             if (ckpt.data.len > 0) tiger.free_host_slice(u8, ckpt.data);
         }
         if (self.prefix_cache.side_shield_buf.len > 0) tiger.free_host_slice(u8, self.prefix_cache.side_shield_buf);
         self.prefix_cache = .{};
+    }
+
+    /// Flush the current live GPU session to the persistent PrefixStore (e.g. before server shutdown).
+    pub fn flush_prefix_store(self: *Engine) void {
+        if (!self.prefix_cache.enabled or !self.prefix_cache.store.enabled) return;
+        self.save_live_session_to_store(null);
     }
 
     fn compute_local_state_bytes(self: *const Engine) usize {
@@ -2248,7 +2312,9 @@ pub const Engine = struct {
             }
         }
         if (self.ds_f_ring != null) {
-            total += 2 * sz.data + 2 * sz.scale; // DSpark layer 1 (global)
+            const ds_tokens: u32 = @min(token_count, @as(u32, @intCast(self.ds_kv_cap[1])));
+            const dsz = global_kv_bytes_for_tokens(self.kv_format, ds_tokens);
+            total += 2 * dsz.data + 2 * dsz.scale; // DSpark layer 1 (global)
         }
         return total;
     }
@@ -2310,7 +2376,11 @@ pub const Engine = struct {
         tiger.assert(self.prefix_cache.enabled and slot_idx < prefix_checkpoint_count);
         const ckpt = &self.prefix_cache.checkpoints[slot_idx];
         tiger.assert(ckpt.valid);
-        const src = ckpt.data;
+        self.restore_local_state_bytes(ckpt.data);
+    }
+
+    fn restore_local_state_bytes(self: *Engine, src: []const u8) void {
+        tiger.assert(src.len == self.prefix_cache.local_state_bytes);
         var off: usize = 0;
 
         var vi: u32 = 0;
@@ -2359,7 +2429,11 @@ pub const Engine = struct {
 
     fn copy_global_kv_shield(self: *Engine, token_count: u32, save_d2h: bool) void {
         tiger.assert(self.prefix_cache.enabled and token_count > 0 and token_count <= self.prefix_cache.side_shield_max_tokens);
-        const buf = self.prefix_cache.side_shield_buf;
+        self.copy_global_kv_buffer(self.prefix_cache.side_shield_buf, token_count, save_d2h);
+    }
+
+    fn copy_global_kv_buffer(self: *Engine, buf: []u8, token_count: u32, save_d2h: bool) void {
+        tiger.assert(token_count > 0 and token_count <= self.context_tokens_max);
         const sz = global_kv_bytes_for_tokens(self.kv_format, token_count);
         var off: usize = 0;
 
@@ -2419,6 +2493,117 @@ pub const Engine = struct {
         }
         tiger.assert(off <= buf.len);
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+    }
+
+    fn save_snapshot_to_store(
+        self: *Engine,
+        tokens: []const i32,
+        images: []const vision_mod.SessionImage,
+        use_mtp: bool,
+        is_system_prefix: bool,
+        local_state_src: []const u8,
+        supersede_id: u64,
+        pinned_idx: ?usize,
+    ) u64 {
+        if (!self.prefix_cache.enabled or !self.prefix_cache.store.enabled) return 0;
+        if (tokens.len < self.prefix_cache.store.min_tokens or tokens.len > self.context_tokens_max) return 0;
+
+        // Collect only images strictly contained in [0..tokens.len); abort if an image straddles the cut.
+        var img_buf: [vision_mod.images_per_request_max]vision_mod.SessionImage = undefined;
+        var img_count: usize = 0;
+        for (images) |im| {
+            if (im.start >= tokens.len) continue;
+            if (im.start + im.tokens > tokens.len) return 0;
+            img_buf[img_count] = im;
+            img_count += 1;
+        }
+        const snap_imgs = img_buf[0..img_count];
+
+        const token_count: u32 = @intCast(tokens.len);
+        const g_bytes: usize = self.compute_global_kv_prefix_bytes(token_count);
+        const t0: u64 = tiger.clock_monotonic_ns();
+        const res = self.prefix_cache.store.begin_save(
+            tokens,
+            snap_imgs,
+            use_mtp,
+            is_system_prefix,
+            supersede_id,
+            pinned_idx,
+            g_bytes,
+        ) orelse return 0;
+
+        const local_bytes: usize = self.prefix_cache.local_state_bytes;
+        tiger.assert(local_state_src.len == local_bytes);
+        @memcpy(res.buf[0..local_bytes], local_state_src);
+        self.copy_global_kv_buffer(res.buf[local_bytes..], token_count, true);
+
+        const sid: u64 = self.prefix_cache.store.commit_save(
+            res.slot_idx,
+            res.buf,
+            res.keep_in_ram,
+            tokens,
+            snap_imgs,
+            use_mtp,
+            is_system_prefix,
+            g_bytes,
+            pinned_idx,
+        );
+        if (sid != 0) {
+            const ms: f64 = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / 1_000_000.0;
+            const mib: f64 = @as(f64, @floatFromInt(local_bytes + g_bytes)) / (1024.0 * 1024.0);
+            const tag: []const u8 = if (is_system_prefix) "sys" else "session";
+            tiger.print_stdout(
+                "[cache] PrefixStore save ({s}, slot={d}, {d} tok, {d:.1} MiB, {d:.1} ms, RAM={d:.0}/{d:.0} MiB)\n",
+                .{
+                    tag,
+                    res.slot_idx,
+                    token_count,
+                    mib,
+                    ms,
+                    @as(f64, @floatFromInt(self.prefix_cache.store.ram_used_bytes)) / (1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(self.prefix_cache.store.ram_budget_bytes)) / (1024.0 * 1024.0),
+                },
+            );
+        }
+        return sid;
+    }
+
+    fn save_live_session_to_store(self: *Engine, pinned_idx: ?usize) void {
+        if (!self.prefix_cache.enabled or !self.prefix_cache.store.enabled) return;
+        const sess_len: u32 = self.prefix_cache.session_len;
+        if (sess_len < self.prefix_cache.store.min_tokens) return;
+
+        // Prefer slot 2 (prefill_end) over slot 3 (decode_end): OpenAI clients strip model thinking tokens
+        // from assistant history on the next turn, so decode_end tokens diverge at prompt_len while prefill_end
+        // is an exact prefix of the next turn's prompt. Fall back to the longest valid checkpoint if slot 2 is unset.
+        var best_slot: ?usize = null;
+        var best_pos: u32 = 0;
+        const ckpt2 = self.prefix_cache.checkpoints[2];
+        if (ckpt2.valid and ckpt2.pos <= sess_len and ckpt2.pos >= self.prefix_cache.store.min_tokens) {
+            best_slot = 2;
+            best_pos = ckpt2.pos;
+        } else {
+            for (self.prefix_cache.checkpoints, 0..) |ckpt, sidx| {
+                if (ckpt.valid and ckpt.pos <= sess_len and ckpt.pos >= self.prefix_cache.store.min_tokens and ckpt.pos > best_pos) {
+                    best_pos = ckpt.pos;
+                    best_slot = sidx;
+                }
+            }
+        }
+        const sidx = best_slot orelse return;
+        const sid = self.save_snapshot_to_store(
+            self.prefix_cache.session_tokens[0..best_pos],
+            self.session_images[0..self.session_image_count],
+            self.prefix_cache.session_use_mtp,
+            false,
+            self.prefix_cache.checkpoints[sidx].data,
+            self.prefix_cache.active_store_id,
+            pinned_idx,
+        );
+        if (sid != 0) {
+            self.prefix_cache.active_store_id = sid;
+            self.prefix_cache.last_persisted_len = best_pos;
+        }
     }
 
     /// Generate up to `max_new_tokens` into `out_tokens` (and optionally invoke `on_token`).
@@ -2487,57 +2672,113 @@ pub const Engine = struct {
             while (common < max_match and self.prefix_cache.session_tokens[common] == prompt[common]) : (common += 1) {}
             common = self.image_safe_common(common);
 
+            // Evaluate best live GPU / 4-checkpoint resume point.
+            var live_best_pos: u32 = 0;
+            var live_matched_live: bool = false;
+            var live_best_slot: ?usize = null;
+            if (common > 0 and use_mtp == self.prefix_cache.session_use_mtp) {
+                const reusable_limit: u32 = common;
+                if (self.prefix_cache.gpu_live_at_pos > 0 and @as(u32, @intCast(self.prefix_cache.gpu_live_at_pos)) <= reusable_limit) {
+                    live_best_pos = @intCast(self.prefix_cache.gpu_live_at_pos);
+                    live_matched_live = true;
+                }
+                for (self.prefix_cache.checkpoints, 0..) |ckpt, sidx| {
+                    if (ckpt.valid and ckpt.pos <= reusable_limit and ckpt.pos > live_best_pos) {
+                        live_best_pos = ckpt.pos;
+                        live_best_slot = sidx;
+                        live_matched_live = false;
+                    }
+                }
+            }
+
+            // Evaluate best multi-slot RAM/disk PrefixStore match.
+            const store_match_idx: ?usize = self.prefix_cache.store.find_best_match(prompt, self.images, use_mtp);
+            const store_best_pos: u32 = if (store_match_idx) |idx| self.prefix_cache.store.slots[idx].token_count else 0;
+
             // Short non-matching side request while holding a long session? Shield global KV prefix!
-            // Fork: shield whenever the side *prompt* fits. Clients such as OpenCode send title requests with a large
-            // max_tokens (the model's output limit) that stop after ~100 tokens; the defer below drops the session only
-            // if the reply really ran past the shielded prefix.
+            // If the incoming prompt actually matches a substantial PrefixStore entry (>= 512 tok), prefer restoring
+            // from PrefixStore (saving the outgoing session first) instead of uncached prefill under the shield.
             const shield_max: u32 = self.prefix_cache.side_shield_max_tokens;
-            // A final speculative step can advance current_position up to (mtp_block_size_max - 1) past max_new_tokens,
-            // and the defer check adds another (16 + mtp_block_size_max); pad side_need by both so hitting max_tokens
-            // never falsely drops the shielded session.
             const side_pad: u32 = 16 + 2 * constants.mtp_block_size_max;
             const side_need: u32 = prompt_len + max_new_tokens + side_pad;
             const side_prompt_fits: bool = prompt_len + side_min_reply_tokens + side_pad <= shield_max and prompt_len * 2 <= self.prefix_cache.session_len;
-            if (self.prefix_cache.session_len >= 1024 and common < 512 and side_prompt_fits) {
+            if (self.prefix_cache.session_len >= 1024 and common < 512 and side_prompt_fits and store_best_pos < 512) {
                 shield_tokens = @min(self.prefix_cache.session_len, @min(side_need, shield_max));
                 self.copy_global_kv_shield(shield_tokens, true);
                 self.reset();
-            } else if (common > 0 and use_mtp == self.prefix_cache.session_use_mtp) {
-                // Target global KV caches hold full `context_tokens_max` (up to 1M) without wrapping.
-                // DSpark's global KV ring (64K at 1M ctx) only proposes draft tokens that are strictly
-                // verified by the target model, so never clamp target prefix reuse at 65,536!
-                const reusable_limit: u32 = common;
-
-                // Check 1: exact live GPU match (0 ms restore!)
-                var matched_live: bool = false;
-                if (self.prefix_cache.gpu_live_at_pos > 0 and @as(u32, @intCast(self.prefix_cache.gpu_live_at_pos)) <= reusable_limit) {
-                    start_pos = @intCast(self.prefix_cache.gpu_live_at_pos);
-                    matched_live = true;
-                }
-                // Check 2: best host-RAM checkpoint (may be strictly further than live, e.g. prefill_end or system_prefix!)
-                var best_slot: ?usize = null;
-                for (self.prefix_cache.checkpoints, 0..) |ckpt, sidx| {
-                    if (ckpt.valid and ckpt.pos <= reusable_limit and ckpt.pos > start_pos) {
-                        start_pos = ckpt.pos;
-                        best_slot = sidx;
-                        matched_live = false;
-                    }
-                }
-
-                if (start_pos > 0) {
-                    if (!matched_live) {
-                        self.restore_local_state_checkpoint(best_slot.?);
-                    }
-                    self.current_position = @intCast(start_pos);
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_pos), @ptrCast(&self.current_position), @sizeOf(i32), self.stream));
-                    stats.cached_tokens = start_pos;
-                } else {
-                    self.reset();
-                    for (&self.prefix_cache.checkpoints) |*ckpt| ckpt.valid = false;
-                }
             } else {
-                self.reset();
-                for (&self.prefix_cache.checkpoints) |*ckpt| ckpt.valid = false;
+                var restored_from_store: bool = false;
+                if (store_best_pos > live_best_pos) {
+                    const sidx = store_match_idx.?;
+                    // Preserve outgoing live session before overwriting GPU KV (pinning `sidx` against eviction).
+                    self.save_live_session_to_store(sidx);
+
+                    const t_load: u64 = tiger.clock_monotonic_ns();
+                    if (self.prefix_cache.store.acquire_payload(sidx)) |loaded| {
+                        defer self.prefix_cache.store.release_payload(loaded);
+                        // Guard any KV-tail decode-cache slots overlapping [0..loaded.token_count) BEFORE H2D restore!
+                        if (self.dcache_n > 0) self.dcache_tail_guard(loaded.token_count);
+                        self.restore_local_state_bytes(loaded.data[0..loaded.local_state_bytes]);
+                        self.copy_global_kv_buffer(loaded.data[loaded.local_state_bytes..], loaded.token_count, false);
+
+                        start_pos = loaded.token_count;
+                        self.current_position = @intCast(start_pos);
+                        tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_pos), @ptrCast(&self.current_position), @sizeOf(i32), self.stream));
+                        stats.cached_tokens = start_pos;
+
+                        // Populate live session metadata for the restored prefix.
+                        @memcpy(self.prefix_cache.session_tokens[0..start_pos], prompt[0..start_pos]);
+                        self.prefix_cache.session_len = start_pos;
+                        self.prefix_cache.session_use_mtp = use_mtp;
+                        self.prefix_cache.gpu_live_at_pos = @intCast(start_pos);
+                        const slot = &self.prefix_cache.store.slots[sidx];
+                        self.session_image_count = slot.image_count;
+                        for (slot.images[0..slot.image_count], 0..) |im, k| self.session_images[k] = im;
+
+                        for (&self.prefix_cache.checkpoints) |*ckpt| ckpt.valid = false;
+                        // Keep restored local state in checkpoint 0 (for sys prefix) or 2 so rollback/save works immediately.
+                        const ckpt_slot: usize = if (loaded.is_system_prefix) 0 else 2;
+                        @memcpy(self.prefix_cache.checkpoints[ckpt_slot].data, loaded.data[0..loaded.local_state_bytes]);
+                        self.prefix_cache.checkpoints[ckpt_slot].pos = start_pos;
+                        self.prefix_cache.checkpoints[ckpt_slot].valid = true;
+
+                        self.prefix_cache.active_store_id = if (loaded.is_system_prefix) 0 else loaded.slot_id;
+                        self.prefix_cache.last_persisted_len = start_pos;
+                        restored_from_store = true;
+
+                        const ms: f64 = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t_load)) / 1_000_000.0;
+                        const src_name: []const u8 = if (loaded.from_disk) "disk" else "RAM";
+                        tiger.print_stdout(
+                            "[cache] PrefixStore HIT ({s}, slot={d}, {d} tok, {d:.1} ms)\n",
+                            .{ src_name, sidx, start_pos, ms },
+                        );
+                    }
+                }
+
+                if (!restored_from_store) {
+                    if (live_best_pos > 0) {
+                        // Branching/rolling back past a large live suffix (e.g. switching threads that share a system prompt)?
+                        // Snapshot the outgoing thread before overwriting its suffix in GPU KV!
+                        if (self.prefix_cache.session_len > live_best_pos and (self.prefix_cache.session_len - live_best_pos) >= 512) {
+                            self.save_live_session_to_store(null);
+                            self.prefix_cache.active_store_id = 0;
+                            self.prefix_cache.last_persisted_len = live_best_pos;
+                        }
+                        start_pos = live_best_pos;
+                        if (!live_matched_live) {
+                            self.restore_local_state_checkpoint(live_best_slot.?);
+                        }
+                        self.current_position = @intCast(start_pos);
+                        tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_pos), @ptrCast(&self.current_position), @sizeOf(i32), self.stream));
+                        stats.cached_tokens = start_pos;
+                    } else {
+                        self.save_live_session_to_store(null);
+                        self.prefix_cache.active_store_id = 0;
+                        self.prefix_cache.last_persisted_len = 0;
+                        self.reset();
+                        for (&self.prefix_cache.checkpoints) |*ckpt| ckpt.valid = false;
+                    }
+                }
             }
         } else {
             self.reset();
@@ -2547,6 +2788,8 @@ pub const Engine = struct {
             if (self.prefix_cache.session_len > shield_tokens and side_end > shield_tokens) {
                 // The side reply overwrote session KV beyond the shield: the cached session is no longer valid.
                 self.prefix_cache.session_len = 0;
+                self.prefix_cache.active_store_id = 0;
+                self.prefix_cache.last_persisted_len = 0;
                 for (&self.prefix_cache.checkpoints) |*ckpt| ckpt.valid = false;
             } else {
                 self.copy_global_kv_shield(shield_tokens, false);
@@ -2567,6 +2810,8 @@ pub const Engine = struct {
             if (!self.prepare_images(start_pos)) {
                 // Nothing of this prompt was written yet, but the cache matching may have moved the state: drop it.
                 self.prefix_cache.session_len = 0;
+                self.prefix_cache.active_store_id = 0;
+                self.prefix_cache.last_persisted_len = 0;
                 self.session_image_count = 0;
                 for (&self.prefix_cache.checkpoints) |*ckpt| ckpt.valid = false;
                 self.prefix_cache.gpu_live_at_pos = -1;
@@ -2607,6 +2852,25 @@ pub const Engine = struct {
             if (tgt.pos > i and tgt.pos < prompt_len) {
                 i = self.prefill_range(prompt, i, tgt.pos, use_mtp, false);
                 self.save_local_state_checkpoint(tgt.slot, i);
+                if (tgt.slot == 0 and self.prefix_cache.store.enabled and i >= self.prefix_cache.store.min_tokens) {
+                    var sys_imgs: [vision_mod.images_per_request_max]vision_mod.SessionImage = undefined;
+                    var sys_img_n: usize = 0;
+                    for (self.images) |im| {
+                        if (im.start < i) {
+                            sys_imgs[sys_img_n] = .{ .start = im.start, .tokens = im.tokens, .hash = im.hash };
+                            sys_img_n += 1;
+                        }
+                    }
+                    _ = self.save_snapshot_to_store(
+                        prompt[0..i],
+                        sys_imgs[0..sys_img_n],
+                        use_mtp,
+                        true,
+                        self.prefix_cache.checkpoints[0].data,
+                        0,
+                        null,
+                    );
+                }
             }
         }
 
@@ -2644,6 +2908,9 @@ pub const Engine = struct {
         stats.last_token_id = first_tok;
         if (on_token) |cb| {
             if (!cb(callback_context.?, first_tok)) {
+                if (self.prefix_cache.enabled and shield_tokens == 0 and self.prefix_cache.store.enabled and (prompt_len - start_pos) >= 1024) {
+                    self.save_live_session_to_store(null);
+                }
                 self.stage_lend_end();
                 self.dcache_fill_join();
                 self.dcache_restore_persistent();
@@ -2652,6 +2919,9 @@ pub const Engine = struct {
             }
         }
         if (first_tok == constants.eos_token_id or stats.generated_tokens >= max_new_tokens) {
+            if (self.prefix_cache.enabled and shield_tokens == 0 and self.prefix_cache.store.enabled and (prompt_len - start_pos) >= 1024) {
+                self.save_live_session_to_store(null);
+            }
             self.stage_lend_end();
             self.dcache_fill_join();
             self.dcache_restore_persistent();
@@ -2987,6 +3257,13 @@ pub const Engine = struct {
             self.prefix_cache.gpu_live_at_pos = self.current_position;
             if (self.prefix_cache.session_len >= 128) {
                 self.save_local_state_checkpoint(3, self.prefix_cache.session_len);
+            }
+            const added_since_persist: u32 = if (prompt_len > self.prefix_cache.last_persisted_len)
+                (prompt_len - self.prefix_cache.last_persisted_len)
+            else
+                0;
+            if (self.prefix_cache.store.enabled and (added_since_persist >= 1024 or (prompt_len - start_pos) >= 1024)) {
+                self.save_live_session_to_store(null);
             }
         }
         self.dcache_restore_persistent(); // queued behind the checkpoint copies; runs while the answer goes out
