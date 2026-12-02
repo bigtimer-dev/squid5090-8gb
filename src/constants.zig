@@ -41,6 +41,8 @@ pub const mtp_intermediate_dim: u32 = 9216;
 pub const mtp_block_size_max: u32 = 8; // anchor + 7 drafts
 pub const mtp_draft_count_max: u32 = 7;
 pub const mtp_markov_rank: u32 = 256;
+pub const mtp_draft_ring_sink: u32 = 64;
+pub const mtp_draft_ring_default_window: u32 = 16384;
 pub const mtp_target_visits: [4]u32 = .{ 5, 23, 41, 48 };
 
 // FlashDecoding Split-K and Q4 KV constants
@@ -78,12 +80,14 @@ pub const KVFormat = enum(u8) {
     bf16 = 0,
     fp8 = 1,
     q4 = 2,
+    wht_q4 = 3,
 
     pub fn name(self: KVFormat) []const u8 {
         return switch (self) {
             .bf16 => "bf16",
             .fp8 => "fp8",
             .q4 => "q4",
+            .wht_q4 => "wht_q4",
         };
     }
 };
@@ -180,7 +184,7 @@ pub fn kv_cache_pair_vram_bytes(capacity_tokens: u32, kv_format: KVFormat) u64 {
         .bf16 => 2 * tiger.align_up_u64(cap * kv_dim * 2, vram_alignment_bytes),
         .fp8 => 2 * tiger.align_up_u64(cap * kv_dim, vram_alignment_bytes) +
             2 * tiger.align_up_u64(cap * kv_head_count * 2, vram_alignment_bytes),
-        .q4 => 2 * tiger.align_up_u64(cap * (kv_dim / 2), vram_alignment_bytes) +
+        .q4, .wht_q4 => 2 * tiger.align_up_u64(cap * (kv_dim / 2), vram_alignment_bytes) +
             2 * tiger.align_up_u64(cap * kv_q4_scales_per_token * 2, vram_alignment_bytes),
     };
 }

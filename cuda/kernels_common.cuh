@@ -360,12 +360,101 @@ constexpr size_t SPLIT_D_OFF = SPLIT_MD_ELEMS;
 constexpr size_t SPLIT_O_OFF = 2 * SPLIT_MD_ELEMS; // 24960
 constexpr size_t SPLIT_BUF_FLOATS = SPLIT_O_OFF + SPLIT_MD_ELEMS * HEAD_DIM; // 1622400
 
+// Deterministic SplitMix64 +/-1 sign vector for 128-dim Randomized Walsh-Hadamard Transform (RWHT).
+__device__ __forceinline__ float wht_sign_128(int d) {
+    constexpr uint64_t MASK_LO = 0x9e3779b97f4a7c15ULL;
+    constexpr uint64_t MASK_HI = 0xbf58476d1ce4e5b9ULL;
+    uint64_t bit = (d < 64) ? ((MASK_LO >> d) & 1ULL) : ((MASK_HI >> (d - 64)) & 1ULL);
+    return bit ? 1.0f : -1.0f;
+}
+
+// Orthonormal 128-point Walsh-Hadamard transform across a 128-thread CTA (tid in [0, 127]).
+// Uses 5 intra-warp shuffles + 2 cross-warp butterflies in sm128[128]. Exact involution: H_128^2 = I.
+__device__ __forceinline__ float wht128_block(float val, int tid, float* sm128) {
+    int lane = tid & 31;
+    #pragma unroll
+    for (int mask = 1; mask < 32; mask <<= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, val, mask);
+        val = (lane & mask) ? (other - val) : (val + other);
+    }
+    sm128[tid] = val;
+    __syncthreads();
+    float p32 = sm128[tid ^ 32];
+    val = (tid & 32) ? (p32 - val) : (val + p32);
+    __syncthreads();
+    sm128[tid] = val;
+    __syncthreads();
+    float p64 = sm128[tid ^ 64];
+    val = (tid & 64) ? (p64 - val) : (val + p64);
+    __syncthreads();
+    return val * INV_SQRT_HEAD_DIM;
+}
+
+__device__ __forceinline__ float wht128_fwd(float val, int tid, float* sm128) {
+    return wht128_block(val * wht_sign_128(tid), tid, sm128);
+}
+
+__device__ __forceinline__ float wht128_inv(float val, int tid, float* sm128) {
+    return wht128_block(val, tid, sm128) * wht_sign_128(tid);
+}
+
+// Zero-SMEM inverse RWHT-128 for 4 threads (tid4 = lane & 3) owning v[0..31] at d = nt*8 + tid4*2 + sub.
+// Must be called warp-convergently (all 32 lanes active).
+__device__ __forceinline__ void wht128_inv_4t(float v[32], int tid4) {
+    // Bit 0 (stride 1, in-register)
+    #pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        float a = v[2 * nt];
+        float b = v[2 * nt + 1];
+        v[2 * nt]     = a + b;
+        v[2 * nt + 1] = a - b;
+    }
+    // Bits 1..2 (strides 2, 4 via warp shuffle across tid4)
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        float other = __shfl_xor_sync(0xffffffffu, v[i], 1);
+        v[i] = (tid4 & 1) ? (other - v[i]) : (v[i] + other);
+    }
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        float other = __shfl_xor_sync(0xffffffffu, v[i], 2);
+        v[i] = (tid4 & 2) ? (other - v[i]) : (v[i] + other);
+    }
+    // Bits 3..6 (strides 8, 16, 32, 64 in-register across nt)
+    #pragma unroll
+    for (int step = 1; step < 16; step <<= 1) {
+        #pragma unroll
+        for (int nt = 0; nt < 16; ++nt) {
+            if ((nt & step) == 0) {
+                int nt2 = nt | step;
+                float a0 = v[2 * nt],     b0 = v[2 * nt2];
+                float a1 = v[2 * nt + 1], b1 = v[2 * nt2 + 1];
+                v[2 * nt]     = a0 + b0;
+                v[2 * nt2]    = a0 - b0;
+                v[2 * nt + 1] = a1 + b1;
+                v[2 * nt2 + 1] = a1 - b1;
+            }
+        }
+    }
+    // Scale + inverse randomized signs
+    #pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        int d0 = nt * 8 + tid4 * 2;
+        v[2 * nt]     *= INV_SQRT_HEAD_DIM * wht_sign_128(d0);
+        v[2 * nt + 1] *= INV_SQRT_HEAD_DIM * wht_sign_128(d0 + 1);
+    }
+}
+
 // Store one 128-dim KV head using 128 threads (tid = 0..127, 4 warps, caller provides sm[4]).
-// KV_FMT: 0 = BF16, 1 = FP8 (E4M3 + per-head half scale), 2 = Q4 ([-7..7]+7 + group-64 half scale).
+// KV_FMT: 0 = BF16, 1 = FP8, 2 = Q4, 3 = WHT_Q4 (RWHT-128 + Q4).
 template <int KV_FMT>
 __device__ __forceinline__ void store_kv_head_128(
     float val, int slot, int h, int tid,
-    void* __restrict__ cache, __half* __restrict__ scales, float* sm) {
+    void* __restrict__ cache, __half* __restrict__ scales, float* sm,
+    float* wht_sm128 = nullptr) {
+    if constexpr (KV_FMT == 3) {
+        val = wht128_fwd(val, tid, wht_sm128);
+    }
     if constexpr (KV_FMT == 0) {
         static_cast<__nv_bfloat16*>(cache)[(size_t)slot * KV_DIM + h * HEAD_DIM + tid] = __float2bfloat16(val);
     } else if constexpr (KV_FMT == 1) {
@@ -472,6 +561,7 @@ template <int KV_FMT> struct KvRaw8;
 template <> struct KvRaw8<0> { uint4 d; };
 template <> struct KvRaw8<1> { uint2 d; __half sc; };
 template <> struct KvRaw8<2> { uint32_t d; __half sc; };
+template <> struct KvRaw8<3> { uint32_t d; __half sc; };
 
 template <int KV_FMT>
 __device__ __forceinline__ KvRaw8<KV_FMT> load_kv_8elems_raw(
@@ -525,7 +615,19 @@ __device__ __forceinline__ uint4 kv_raw_to_h2x4(const KvRaw8<KV_FMT>& r) {
 // Shared Blackwell FP16 Tensor Core (m16n8k16 + ldmatrix.x4 / ldmatrix.x2.trans) Split-K Bulk Engine!
 // TILE_T = 32 (2 slices x 16 tokens): 17.4 KB SMEM (s_k + s_v together -> ONLY 2 syncs/tile, 4-5 blocks/SM!).
 // NM = 1 (THREADS=64) for Q_CNT <= 16 (B=1..5); NM = 2 (THREADS=128) for Q_CNT <= 32 (B=6..8, DSpark).
-template <int KV_FMT, int Q_CNT, int Q_STRIDE, int THREADS>
+template <bool RING_SINK>
+__device__ __forceinline__ int kv_bulk_map_slot(int idx_pos, int kv_cap, int ring_sink, int ring_start) {
+    if constexpr (RING_SINK) {
+        if (idx_pos < ring_sink) return idx_pos;
+        int ring_len = kv_cap - ring_sink;
+        int logical_pos = ring_start + (idx_pos - ring_sink);
+        return ring_sink + ((logical_pos - ring_sink) % ring_len);
+    } else {
+        return idx_pos % kv_cap;
+    }
+}
+
+template <int KV_FMT, int Q_CNT, int Q_STRIDE, int THREADS, bool RING_SINK = false>
 __device__ __forceinline__ void run_tc_bulk_splitk(
     const float* __restrict__ q_base_ptr,
     const void* __restrict__ k_cache,
@@ -534,7 +636,9 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
     const __half* __restrict__ v_scale,
     int kv_cap,
     int kvh, int split_slot, int t_start, int t_end,
-    float* __restrict__ split_buf) {
+    float* __restrict__ split_buf,
+    int ring_sink = 0,
+    int ring_start = 0) {
     constexpr int NM = (Q_CNT > 16) ? 2 : 1;
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -643,7 +747,7 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
     for (int i = 0; i < PER; ++i) {
         const int idx = tid + i * THREADS, t_loc = idx >> 4, sub = idx & 15;
         if (t_loc < min(32, t_end - t_start)) {
-            const int slot = (t_start + t_loc) % kv_cap;
+            const int slot = kv_bulk_map_slot<RING_SINK>(t_start + t_loc, kv_cap, ring_sink, ring_start);
             rk[i] = load_kv_8elems_raw<KV_FMT>(k_cache, k_scale, slot, kvh, sub);
             rv[i] = load_kv_8elems_raw<KV_FMT>(v_cache, v_scale, slot, kvh, sub);
         }
@@ -670,7 +774,7 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
             for (int i = 0; i < PER; ++i) {
                 const int idx = tid + i * THREADS, t_loc = idx >> 4, sub = idx & 15;
                 if (t_loc < nlen) {
-                    const int slot = (n0 + t_loc) % kv_cap;
+                    const int slot = kv_bulk_map_slot<RING_SINK>(n0 + t_loc, kv_cap, ring_sink, ring_start);
                     rk[i] = load_kv_8elems_raw<KV_FMT>(k_cache, k_scale, slot, kvh, sub);
                     rv[i] = load_kv_8elems_raw<KV_FMT>(v_cache, v_scale, slot, kvh, sub);
                 }
@@ -683,7 +787,7 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
             int t_loc = idx >> 4;
             int sub = idx & 15;
             if (t_loc < tile_len) {
-                int slot = (t0 + t_loc) % kv_cap;
+                int slot = kv_bulk_map_slot<RING_SINK>(t0 + t_loc, kv_cap, ring_sink, ring_start);
                 *reinterpret_cast<uint4*>(&smem.kv.s_k[t_loc][sub * 8]) =
                     load_kv_8elems_h2x4<KV_FMT>(k_cache, k_scale, slot, kvh, sub);
                 *reinterpret_cast<uint4*>(&smem.kv.s_v[t_loc][sub * 8]) =

@@ -58,6 +58,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var image_path: []const u8 = "";
     var cache_dir: []const u8 = "";
     var disable_prefix_disk: bool = false;
+    var kv_basin: bool = false;
 
     var arg_i: usize = 3;
     while (arg_i < argv.len) : (arg_i += 1) {
@@ -148,6 +149,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             cache_dir = std.mem.span(argv[arg_i]);
         } else if (std.mem.eql(u8, arg, "--no-prefix-disk")) {
             disable_prefix_disk = true;
+        } else if (std.mem.eql(u8, arg, "--kv-basin")) {
+            kv_basin = true;
         }
     }
 
@@ -190,13 +193,24 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     defer if (need_tokenizer) tokenizer.deinit();
 
+    if (kv_basin) {
+        const c_setenv = struct {
+            extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        };
+        _ = c_setenv.setenv("SQUID_BASIN_KV", "1", 1);
+    }
+    const basin_on: bool = kv_basin or engine_mod.basin_kv_enabled_env();
     const quant_mode: constants.QuantMode = parse_mode(mode_str);
-    const kv_format: constants.KVFormat = if (std.mem.eql(u8, kv_str, "bf16"))
+    const kv_format: constants.KVFormat = if (basin_on)
+        .q4
+    else if (std.mem.eql(u8, kv_str, "bf16"))
         .bf16
     else if (std.mem.eql(u8, kv_str, "fp8"))
         .fp8
     else if (std.mem.eql(u8, kv_str, "q4"))
         .q4
+    else if (std.mem.eql(u8, kv_str, "wht_q4") or std.mem.eql(u8, kv_str, "wht-q4"))
+        .wht_q4
     else if (quant_mode == .exact)
         .bf16
     else if (ctx > 458_752)

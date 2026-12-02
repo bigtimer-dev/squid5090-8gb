@@ -577,6 +577,7 @@ pub extern "c" fn squid_launch_dspark_commit(
     ctx_ks: [*]const ?*anyopaque,
     ctx_vs: [*]const ?*anyopaque,
     ctx_cap: [*]const i32,
+    global_ring_sink: i32,
     global_kv_fmt: u8,
     f_ring: [*]f32,
     scratch_mix: [*]f32,
@@ -598,6 +599,7 @@ pub extern "c" fn squid_launch_dspark_draft(
     ctx_ks: [*]const ?*const anyopaque,
     ctx_vs: [*]const ?*const anyopaque,
     ctx_cap: [*]const i32,
+    global_ring_sink: i32,
     global_kv_fmt: u8,
     split_buf: [*]f32,
     f_ring: [*]const f32,
@@ -856,3 +858,107 @@ pub extern "c" fn squid_vision_forward(args: *const SquidVisionArgs, stream: ?*a
 pub extern "c" fn squid_image_probe(buf: [*]const u8, len: usize, w: *c_int, h: *c_int) c_int;
 pub extern "c" fn squid_image_decode_rgb(buf: [*]const u8, len: usize, w: *c_int, h: *c_int) ?[*]u8;
 pub extern "c" fn squid_image_free(p: ?[*]u8) void;
+
+// --- BasinKV Bounded-VRAM Sparse Bulk KV (cuda/kernels_basin.cu) ---
+pub extern "c" fn squid_launch_basin_seal_quest_from_q4(
+    k_q4: *const anyopaque,
+    k_scale: *const anyopaque,
+    src_cap: i32,
+    blk_start: i32,
+    n_blks: i32,
+    M: i32,
+    idx_kmin: [*]i8,
+    idx_kmax: [*]i8,
+    idx_smin: [*]f32,
+    idx_smax: [*]f32,
+    stream: ?*anyopaque,
+) void;
+
+pub extern "c" fn squid_launch_basin_snapshot_q(
+    qrgs: [*]const f32,
+    q_snap: [*]f32,
+    batch_size: i32,
+    stream: ?*anyopaque,
+) void;
+
+pub extern "c" fn squid_launch_basin_lookahead(
+    q_snap: [*]const f32,
+    idx_kmin: [*]const i8,
+    idx_kmax: [*]const i8,
+    idx_smin: [*]const f32,
+    idx_smax: [*]const f32,
+    scores_scratch: [*]f32,
+    gpu_to_cpu: [*]i32,
+    cpu_to_gpu: [*]i32,
+    slot_lrs: [*]i32,
+    admit_src: [*]i32,
+    admit_dst: [*]i32,
+    d_step_per_h: [*]i32,
+    host_k: *const anyopaque,
+    host_v: *const anyopaque,
+    host_ks: *const anyopaque,
+    host_vs: *const anyopaque,
+    hot_k: *anyopaque,
+    hot_v: *anyopaque,
+    hot_ks: *anyopaque,
+    hot_vs: *anyopaque,
+    batch_size: i32,
+    M: i32,
+    W_BLKS: i32,
+    C_cap: i32,
+    C_stride: i32,
+    elig_end_override: i32,
+    d_pos: ?*const i32,
+    alpha: f32,
+    cofetch_flag: i32,
+    stream: ?*anyopaque,
+) void;
+
+pub extern "c" fn squid_launch_basin_bulk_attn(
+    qrgs: [*]const f32,
+    hot_k: *const anyopaque,
+    hot_v: *const anyopaque,
+    hot_ks: *const anyopaque,
+    hot_vs: *const anyopaque,
+    gpu_to_cpu: [*]const i32,
+    W_BLKS: i32,
+    batch_size: i32,
+    d_pos: *const i32,
+    split_buf: [*]f32,
+    stream: ?*anyopaque,
+) void;
+
+pub extern "c" fn squid_launch_basin_prefill_flash_attn_tiled(
+    qrgs: [*]const f32,
+    rel_proj: *const anyopaque,
+    k_tile: *const anyopaque,
+    v_tile: *const anyopaque,
+    ks_tile: *const anyopaque,
+    vs_tile: *const anyopaque,
+    kv_base_pos: i32,
+    kv_tile_len: i32,
+    is_first_tile: i32,
+    is_last_tile: i32,
+    o_acc: [*]f32,
+    m_acc: [*]f32,
+    d_acc: [*]f32,
+    out_gated_h: *anyopaque,
+    batch_size: i32,
+    d_pos: *const i32,
+    stream: ?*anyopaque,
+) void;
+
+pub extern "c" fn squid_launch_basin_copy_q4_to_ring(
+    src_k: *const anyopaque,
+    src_v: *const anyopaque,
+    src_ks: *const anyopaque,
+    src_vs: *const anyopaque,
+    dst_k: *anyopaque,
+    dst_v: *anyopaque,
+    dst_ks: *anyopaque,
+    dst_vs: *anyopaque,
+    pos0: i32,
+    count: i32,
+    ring_cap: i32,
+    stream: ?*anyopaque,
+) void;

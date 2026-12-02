@@ -129,11 +129,93 @@ const prefill_local_attn_sub: u32 = 256;
 
 /// KV format of the 40 sliding-window visits: bf16 (default), or fp8 with SQUID_LOCAL_KV=fp8 (the format of
 /// --kv fp8: E4M3 + a half scale per token and KV head; numerical change).
+pub const basin_global_visit_count: usize = 8;
+pub const basin_block_tokens: u32 = 16;
+pub const basin_tail_cap: u32 = 1536; // 1024 + 512 (exact 96 x 16 blocks -> zero wrap inside any block)
+pub const basin_c_stride: u32 = 32;
+pub const basin_prefill_tile_toks: u32 = 8192; // 8.5 MiB Q4 tile inside idle 36 MiB p_moe_act_h
+
+pub const BasinKVConfig = struct {
+    enabled: bool = false,
+    resident_tokens: u32 = 2048,
+    w_blks: u32 = 128,
+    cap_c: u32 = 8,
+    alpha: f32 = 0.25,
+    cofetch: i32 = 1,
+};
+
+pub fn basin_kv_enabled_env() bool {
+    if (tiger.getenv("SQUID_BASIN_KV")) |v| {
+        const s = std.mem.span(v);
+        return s.len > 0 and !std.mem.eql(u8, s, "0") and !std.mem.eql(u8, s, "off") and !std.mem.eql(u8, s, "false");
+    }
+    return false;
+}
+
+pub fn basin_kv_config_env() BasinKVConfig {
+    var cfg = BasinKVConfig{};
+    if (!basin_kv_enabled_env()) return cfg;
+    cfg.enabled = true;
+    if (tiger.getenv("SQUID_BASIN_RESIDENT")) |v| {
+        if (std.fmt.parseInt(u32, std.mem.span(v), 10)) |parsed| {
+            const clamped = @min(@as(u32, 8192), @max(@as(u32, 512), parsed));
+            cfg.resident_tokens = (clamped + 255) & ~@as(u32, 255);
+        } else |_| {}
+    }
+    cfg.w_blks = cfg.resident_tokens / basin_block_tokens;
+    if (tiger.getenv("SQUID_BASIN_CAP")) |v| {
+        if (std.fmt.parseInt(u32, std.mem.span(v), 10)) |parsed| {
+            cfg.cap_c = @min(basin_c_stride, @max(@as(u32, 1), parsed));
+        } else |_| {}
+    }
+    if (tiger.getenv("SQUID_BASIN_ALPHA")) |v| {
+        if (std.fmt.parseFloat(f32, std.mem.span(v))) |parsed| {
+            cfg.alpha = parsed;
+        } else |_| {}
+    }
+    if (tiger.getenv("SQUID_BASIN_COFETCH")) |v| {
+        const s = std.mem.span(v);
+        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off")) cfg.cofetch = 0;
+    }
+    return cfg;
+}
+
 pub fn local_kv_format_env() constants.KVFormat {
     if (tiger.getenv("SQUID_LOCAL_KV")) |v| {
-        if (std.mem.eql(u8, std.mem.span(v), "fp8")) return .fp8;
+        const s = std.mem.span(v);
+        if (std.mem.eql(u8, s, "fp8")) return .fp8;
+        if (std.mem.eql(u8, s, "q4")) return .q4;
+        if (std.mem.eql(u8, s, "wht_q4") or std.mem.eql(u8, s, "wht-q4")) return .wht_q4;
     }
     return .bf16;
+}
+
+pub const DsparkGlobalKVSpec = struct {
+    cap: u32,
+    sink: u32,
+};
+
+/// Static sink + local ring KV cap for DSpark Layer 1 (BasinKV DraftRing).
+/// SQUID_DSPARK_RING=0 (or "off"/"full") restores the full context_tokens_max buffer;
+/// default 4096 uses sink=64 + ring=4096 + guard=8 (4168 slots, freeing ~132 MiB VRAM at 128K q4).
+pub fn dspark_global_kv_spec(context_tokens_max: u32) DsparkGlobalKVSpec {
+    var win: u32 = constants.mtp_draft_ring_default_window;
+    if (tiger.getenv("SQUID_DSPARK_RING")) |v| {
+        const s = std.mem.span(v);
+        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "full")) {
+            win = 0;
+        } else if (std.fmt.parseInt(u32, s, 10)) |parsed| {
+            win = parsed;
+        } else |_| {}
+    }
+    const full_cap: u32 = if (context_tokens_max > 524_288) 65_536 else context_tokens_max;
+    if (win == 0) return .{ .cap = full_cap, .sink = 0 };
+    const sink: u32 = constants.mtp_draft_ring_sink;
+    const min_win: u32 = 256;
+    const eff_win: u32 = @max(win, min_win);
+    const ring_cap: u32 = sink + eff_win + constants.mtp_block_size_max;
+    if (ring_cap >= full_cap) return .{ .cap = full_cap, .sink = 0 };
+    return .{ .cap = ring_cap, .sink = sink };
 }
 const prefill_sub_chunks_max: u32 = prefill_batch_max / constants.mtp_block_size_max; // 256
 
@@ -388,11 +470,49 @@ pub const Engine = struct {
 
     // DSpark KV caches and f_ring
     ds_kv_cap: [constants.mtp_layer_count]i32 = .{ 0, 0, 0 },
+    ds_ring_sink: i32 = 0,
     ds_k_cache: [constants.mtp_layer_count]?*anyopaque = .{ null, null, null },
     ds_v_cache: [constants.mtp_layer_count]?*anyopaque = .{ null, null, null },
     ds_k_scale: [constants.mtp_layer_count]?*anyopaque = .{ null, null, null },
     ds_v_scale: [constants.mtp_layer_count]?*anyopaque = .{ null, null, null },
     ds_f_ring: ?[*]f32 = null,
+
+    // BasinKV bounded-VRAM sparse bulk KV (8 global visits, Quest INT8 + pinned NHD Q4 host cold tier)
+    basin_enabled: bool = false,
+    basin_cfg: BasinKVConfig = .{},
+    basin_m_blks: u32 = 0,
+    basin_sealed_blks: u32 = 0,
+    basin_visit_to_g: [constants.visit_count]i8 = @splat(-1),
+    basin_g_to_visit: [basin_global_visit_count]u32 = @splat(0),
+    basin_stream: ?*anyopaque = null,
+    basin_fork_ev: ?*anyopaque = null,
+    basin_join_ev: ?*anyopaque = null,
+    basin_hot_k: [basin_global_visit_count]?*anyopaque = @splat(null),
+    basin_hot_v: [basin_global_visit_count]?*anyopaque = @splat(null),
+    basin_hot_ks: [basin_global_visit_count]?*anyopaque = @splat(null),
+    basin_hot_vs: [basin_global_visit_count]?*anyopaque = @splat(null),
+    basin_idx_kmin: [basin_global_visit_count][*]i8 = undefined,
+    basin_idx_kmax: [basin_global_visit_count][*]i8 = undefined,
+    basin_idx_smin: [basin_global_visit_count][*]f32 = undefined,
+    basin_idx_smax: [basin_global_visit_count][*]f32 = undefined,
+    basin_g2c: [basin_global_visit_count][*]i32 = undefined,
+    basin_c2g: [basin_global_visit_count][*]i32 = undefined,
+    basin_lrs: [basin_global_visit_count][*]i32 = undefined,
+    basin_admit_src: [basin_global_visit_count][*]i32 = undefined,
+    basin_admit_dst: [basin_global_visit_count][*]i32 = undefined,
+    basin_step_h: [basin_global_visit_count][*]i32 = undefined,
+    basin_q_snap: [basin_global_visit_count][*]f32 = undefined,
+    basin_scores: [*]f32 = undefined,
+    basin_host_base_h: ?*anyopaque = null,
+    basin_host_base_d: ?*anyopaque = null,
+    basin_host_k_h: [basin_global_visit_count][*]u8 = undefined,
+    basin_host_v_h: [basin_global_visit_count][*]u8 = undefined,
+    basin_host_ks_h: [basin_global_visit_count][*]u8 = undefined,
+    basin_host_vs_h: [basin_global_visit_count][*]u8 = undefined,
+    basin_host_k_d: [basin_global_visit_count]?*anyopaque = @splat(null),
+    basin_host_v_d: [basin_global_visit_count]?*anyopaque = @splat(null),
+    basin_host_ks_d: [basin_global_visit_count]?*anyopaque = @splat(null),
+    basin_host_vs_d: [basin_global_visit_count]?*anyopaque = @splat(null),
 
     // Activation scratch arena (sized for B = mtp_block_size_max = 8)
     split_buf: [*]f32 = undefined,
@@ -511,6 +631,12 @@ pub const Engine = struct {
         self.kv_format = kv_format;
         self.local_kv_format = local_kv_format_env();
         if (self.local_kv_format != .bf16) tiger.print_stdout("[kv] sliding-window visits: {s} KV (SQUID_LOCAL_KV)\n", .{self.local_kv_format.name()});
+        self.basin_cfg = basin_kv_config_env();
+        self.basin_enabled = self.basin_cfg.enabled and (kv_format == .q4 or kv_format == .wht_q4);
+        if (self.basin_enabled) {
+            self.kv_format = .q4; // BasinKV uses unrotated Q4 host/hot slabs + Quest INT8
+            self.basin_m_blks = (context_tokens_max + basin_block_tokens - 1) / basin_block_tokens;
+        }
         self.schedule = constants.build_visit_schedule();
         self.prefill_cap = prefill_chunk_tokens();
 
@@ -519,6 +645,11 @@ pub const Engine = struct {
         tiger.assert_cuda(cuda.squid_cuda_event_create(&self.fork_event, 1));
         tiger.assert_cuda(cuda.squid_cuda_event_create(&self.join_event, 1));
         tiger.assert_cuda(cuda.squid_cuda_event_create(&self.done_event, 1));
+        if (self.basin_enabled) {
+            tiger.assert_cuda(cuda.squid_cuda_stream_create(&self.basin_stream));
+            tiger.assert_cuda(cuda.squid_cuda_event_create(&self.basin_fork_ev, 1));
+            tiger.assert_cuda(cuda.squid_cuda_event_create(&self.basin_join_ev, 1));
+        }
 
         const expert_groups_bytes: u64 = cuda.squid_sizeof_expert_groups();
         tiger.assert(expert_groups_bytes > 0);
@@ -528,7 +659,7 @@ pub const Engine = struct {
         const runtime_bytes: u64 = compute_runtime_vram_bytes(
             &self.schedule,
             context_tokens_max,
-            kv_format,
+            self.kv_format,
             has_dspark,
             expert_groups_bytes,
             self.prefill_cap,
@@ -536,32 +667,126 @@ pub const Engine = struct {
         self.arena = vram_arena.VRAMArena.init(runtime_bytes);
 
         // Pass 2: carve every runtime buffer from the single contiguous VRAMArena
+        var g_idx: usize = 0;
         var vi: u32 = 0;
         while (vi < constants.visit_count) : (vi += 1) {
             const is_glob: bool = self.schedule[vi].is_global;
-            const cap: u32 = if (is_glob) context_tokens_max else (constants.swa_window_tokens + prefill_local_attn_sub);
-            const vfmt: constants.KVFormat = if (is_glob) kv_format else self.local_kv_format;
+            const cap: u32 = if (is_glob)
+                (if (self.basin_enabled) basin_tail_cap else context_tokens_max)
+            else
+                (constants.swa_window_tokens + prefill_local_attn_sub);
+            const vfmt: constants.KVFormat = if (is_glob) self.kv_format else self.local_kv_format;
             self.kv_cap[vi] = @intCast(cap);
             self.alloc_kv_pair(cap, vfmt, &self.k_cache[vi], &self.v_cache[vi], &self.k_scale[vi], &self.v_scale[vi]);
+            if (is_glob) {
+                self.basin_visit_to_g[vi] = @intCast(g_idx);
+                self.basin_g_to_visit[g_idx] = vi;
+                g_idx += 1;
+            }
             self.k_ring[vi] = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.kv_dim);
             self.v_ring[vi] = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.kv_dim);
             self.attn_ring[vi] = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.hidden_dim);
             self.mlp_ring[vi] = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.hidden_dim);
         }
+        tiger.assert(g_idx == basin_global_visit_count);
+
+        if (self.basin_enabled) {
+            const m64: u64 = self.basin_m_blks;
+            const w_blks64: u64 = self.basin_cfg.w_blks;
+            const w_tok64: u64 = self.basin_cfg.resident_tokens;
+            const n_kv: u64 = constants.kv_head_count;
+            const d_head: u64 = constants.head_dim;
+            const hot_data_bytes: u64 = n_kv * w_tok64 * (d_head / 2);
+            const hot_scale_bytes: u64 = n_kv * w_tok64 * constants.kv_q4_groups_per_head * 2;
+            const idx_q_elems: u64 = n_kv * m64 * d_head;
+            const idx_s_elems: u64 = n_kv * m64;
+            const g2c_elems: u64 = n_kv * w_blks64;
+            const c2g_elems: u64 = n_kv * m64;
+            const admit_elems: u64 = n_kv * basin_c_stride;
+            const q_snap_elems: u64 = @as(u64, constants.mtp_block_size_max) * constants.query_dim;
+
+            self.basin_scores = self.arena.alloc_many(f32, idx_s_elems);
+            var gi: usize = 0;
+            while (gi < basin_global_visit_count) : (gi += 1) {
+                self.basin_hot_k[gi] = self.arena.alloc_raw(hot_data_bytes);
+                self.basin_hot_v[gi] = self.arena.alloc_raw(hot_data_bytes);
+                self.basin_hot_ks[gi] = self.arena.alloc_raw(hot_scale_bytes);
+                self.basin_hot_vs[gi] = self.arena.alloc_raw(hot_scale_bytes);
+                self.basin_idx_kmin[gi] = self.arena.alloc_many(i8, idx_q_elems);
+                self.basin_idx_kmax[gi] = self.arena.alloc_many(i8, idx_q_elems);
+                self.basin_idx_smin[gi] = self.arena.alloc_many(f32, idx_s_elems);
+                self.basin_idx_smax[gi] = self.arena.alloc_many(f32, idx_s_elems);
+                self.basin_g2c[gi] = self.arena.alloc_many(i32, g2c_elems);
+                self.basin_c2g[gi] = self.arena.alloc_many(i32, c2g_elems);
+                self.basin_lrs[gi] = self.arena.alloc_many(i32, g2c_elems);
+                self.basin_admit_src[gi] = self.arena.alloc_many(i32, admit_elems);
+                self.basin_admit_dst[gi] = self.arena.alloc_many(i32, admit_elems);
+                self.basin_step_h[gi] = self.arena.alloc_many(i32, n_kv);
+                self.basin_q_snap[gi] = self.arena.alloc_many(f32, q_snap_elems);
+            }
+
+            // Single mapped pinned host buffer for all 8 global visits' cold Q4 KV (NHD layout, zero VRAM!)
+            const a = constants.vram_alignment_bytes;
+            const ctx64: u64 = context_tokens_max;
+            const hk_bytes: u64 = tiger.align_up_u64(ctx64 * (constants.kv_dim / 2), a);
+            const hs_bytes: u64 = tiger.align_up_u64(ctx64 * constants.kv_q4_scales_per_token * 2, a);
+            const per_visit_host: u64 = 2 * hk_bytes + 2 * hs_bytes;
+            const total_host: u64 = per_visit_host * basin_global_visit_count;
+            var h_raw: ?*anyopaque = null;
+            var d_raw: ?*anyopaque = null;
+            tiger.assert_cuda(cuda.squid_cuda_malloc_host_pinned(&h_raw, @intCast(total_host), 1));
+            tiger.assert_cuda(cuda.squid_cuda_host_get_device_pointer(&d_raw, h_raw.?));
+            self.basin_host_base_h = h_raw;
+            self.basin_host_base_d = d_raw;
+            const h_base: usize = @intFromPtr(h_raw.?);
+            const d_base: usize = @intFromPtr(d_raw.?);
+            gi = 0;
+            while (gi < basin_global_visit_count) : (gi += 1) {
+                const v_off: usize = @intCast(@as(u64, gi) * per_visit_host);
+                const ok: usize = v_off;
+                const ov: usize = ok + @as(usize, @intCast(hk_bytes));
+                const oks: usize = ov + @as(usize, @intCast(hk_bytes));
+                const ovs: usize = oks + @as(usize, @intCast(hs_bytes));
+                self.basin_host_k_h[gi] = @ptrFromInt(h_base + ok);
+                self.basin_host_v_h[gi] = @ptrFromInt(h_base + ov);
+                self.basin_host_ks_h[gi] = @ptrFromInt(h_base + oks);
+                self.basin_host_vs_h[gi] = @ptrFromInt(h_base + ovs);
+                self.basin_host_k_d[gi] = @ptrFromInt(d_base + ok);
+                self.basin_host_v_d[gi] = @ptrFromInt(d_base + ov);
+                self.basin_host_ks_d[gi] = @ptrFromInt(d_base + oks);
+                self.basin_host_vs_d[gi] = @ptrFromInt(d_base + ovs);
+            }
+            const host_gib: f64 = @as(f64, @floatFromInt(total_host)) / (1024.0 * 1024.0 * 1024.0);
+            const basin_vram_mib: f64 = @as(f64, @floatFromInt(compute_basin_vram_bytes(context_tokens_max, self.basin_cfg))) / (1024.0 * 1024.0);
+            tiger.print_stdout(
+                "[basin] Sparse bulk KV ON: W={d} tok ({d} blks), C={d}, Quest INT8 alpha={d:.2}, cofetch={d} | GPU={d:.1} MiB + tail={d} tok | pinned host={d:.2} GiB\n",
+                .{ self.basin_cfg.resident_tokens, self.basin_cfg.w_blks, self.basin_cfg.cap_c, self.basin_cfg.alpha, self.basin_cfg.cofetch, basin_vram_mib, basin_tail_cap, host_gib },
+            );
+        }
 
         if (has_dspark) {
+            const ds_glob = dspark_global_kv_spec(context_tokens_max);
+            self.ds_ring_sink = @intCast(ds_glob.sink);
             var ml: u32 = 0;
             while (ml < constants.mtp_layer_count) : (ml += 1) {
                 const is_loc: bool = constants.is_mtp_local_layer(ml);
                 const cap: u32 = if (is_loc)
                     (constants.swa_window_tokens + constants.mtp_block_size_max)
-                else if (context_tokens_max > 524_288)
-                    65_536
                 else
-                    context_tokens_max;
+                    ds_glob.cap;
                 const lfmt: constants.KVFormat = if (is_loc) .bf16 else kv_format;
                 self.ds_kv_cap[ml] = @intCast(cap);
                 self.alloc_kv_pair(cap, lfmt, &self.ds_k_cache[ml], &self.ds_v_cache[ml], &self.ds_k_scale[ml], &self.ds_v_scale[ml]);
+            }
+            if (ds_glob.sink > 0) {
+                const full_cap: u32 = if (context_tokens_max > 524_288) 65_536 else context_tokens_max;
+                const saved_bytes: u64 = constants.kv_cache_pair_vram_bytes(full_cap, kv_format) -
+                    constants.kv_cache_pair_vram_bytes(ds_glob.cap, kv_format);
+                const saved_mib: f64 = @as(f64, @floatFromInt(saved_bytes)) / (1024.0 * 1024.0);
+                tiger.print_stdout(
+                    "[dspark] DraftRing global KV cap={d} (sink={d} + window={d} + guard={d}, saved {d:.1} MiB VRAM)\n",
+                    .{ ds_glob.cap, ds_glob.sink, ds_glob.cap - ds_glob.sink - constants.mtp_block_size_max, constants.mtp_block_size_max, saved_mib },
+                );
             }
             self.ds_f_ring = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.hidden_dim);
         }
@@ -1449,10 +1674,11 @@ pub const Engine = struct {
     /// data arrays, ordered by the first KV position each covers, highest first. Also loads the kernels' slot table.
     /// Returns the slot count (<= want).
     fn dcache_tail_layout(self: *Engine, per_expert: u64, want: usize) usize {
+        if (self.basin_enabled) return 0;
         const bpp: u64 = switch (self.kv_format) {
             .bf16 => constants.kv_dim * 2,
             .fp8 => constants.kv_dim,
-            .q4 => constants.kv_dim / 2,
+            .q4, .wht_q4 => constants.kv_dim / 2,
         };
         const max_all = 1024;
         var pos: [max_all]u32 = undefined;
@@ -2143,6 +2369,10 @@ pub const Engine = struct {
         if (self.h_chosen_width) |p| tiger.assert_cuda(cuda.squid_cuda_free_host(@ptrCast(p)));
         if (self.h_lookup_drafts) |p| tiger.assert_cuda(cuda.squid_cuda_free_host(@ptrCast(p)));
         self.deinit_prefix_cache();
+        if (self.basin_host_base_h) |p| tiger.assert_cuda(cuda.squid_cuda_free_host(p));
+        if (self.basin_join_ev) |e| tiger.assert_cuda(cuda.squid_cuda_event_destroy(e));
+        if (self.basin_fork_ev) |e| tiger.assert_cuda(cuda.squid_cuda_event_destroy(e));
+        if (self.basin_stream) |s| tiger.assert_cuda(cuda.squid_cuda_stream_destroy(s));
         self.arena.deinit();
         if (self.done_event) |e| tiger.assert_cuda(cuda.squid_cuda_event_destroy(e));
         if (self.fork_event) |e| tiger.assert_cuda(cuda.squid_cuda_event_destroy(e));
@@ -2166,7 +2396,208 @@ pub const Engine = struct {
         if (self.ds_f_ring) |fr| {
             tiger.assert_cuda(cuda.squid_cuda_memset_async(@ptrCast(fr), 0, constants.sconv_ring_slots * constants.hidden_dim * 4, self.stream));
         }
+        if (self.basin_enabled) {
+            self.basin_reset();
+        }
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+    }
+
+    fn basin_reset(self: *Engine) void {
+        if (!self.basin_enabled) return;
+        const n_kv: usize = constants.kv_head_count;
+        const g2c_bytes: usize = n_kv * self.basin_cfg.w_blks * @sizeOf(i32);
+        const c2g_bytes: usize = n_kv * self.basin_m_blks * @sizeOf(i32);
+        const step_bytes: usize = n_kv * @sizeOf(i32);
+        const q_snap_bytes: usize = constants.mtp_block_size_max * constants.query_dim * @sizeOf(f32);
+        var gi: usize = 0;
+        while (gi < basin_global_visit_count) : (gi += 1) {
+            tiger.assert_cuda(cuda.squid_cuda_memset_async(@ptrCast(self.basin_g2c[gi]), 0xFF, g2c_bytes, self.stream));
+            tiger.assert_cuda(cuda.squid_cuda_memset_async(@ptrCast(self.basin_c2g[gi]), 0xFF, c2g_bytes, self.stream));
+            tiger.assert_cuda(cuda.squid_cuda_memset_async(@ptrCast(self.basin_lrs[gi]), 0, g2c_bytes, self.stream));
+            tiger.assert_cuda(cuda.squid_cuda_memset_async(@ptrCast(self.basin_step_h[gi]), 0, step_bytes, self.stream));
+            tiger.assert_cuda(cuda.squid_cuda_memset_async(@ptrCast(self.basin_q_snap[gi]), 0, q_snap_bytes, self.stream));
+        }
+        self.basin_sealed_blks = 0;
+    }
+
+    /// Flush all complete 16-token blocks AND any trailing partial-block tokens [pos & ~15 .. pos)
+    /// from VRAM tail_ring into pinned host cold KV so host holds exact [0..pos) before checkpoint/save.
+    fn basin_flush_partial_tail(self: *Engine, pos: u32) void {
+        if (!self.basin_enabled) return;
+        self.basin_flush_and_seal_to(pos);
+        const rem: u32 = pos & 15;
+        if (rem == 0) return;
+        const tok0: u32 = pos & ~@as(u32, 15);
+        const r_slot: u32 = tok0 % basin_tail_cap;
+        const r_k_off: usize = @as(usize, r_slot) * (constants.kv_dim / 2);
+        const r_s_off: usize = @as(usize, r_slot) * constants.kv_q4_scales_per_token * 2;
+        const h_k_off: usize = @as(usize, tok0) * (constants.kv_dim / 2);
+        const h_s_off: usize = @as(usize, tok0) * constants.kv_q4_scales_per_token * 2;
+        const rem_k_bytes: usize = @as(usize, rem) * (constants.kv_dim / 2);
+        const rem_s_bytes: usize = @as(usize, rem) * constants.kv_q4_scales_per_token * 2;
+        var gi: usize = 0;
+        while (gi < basin_global_visit_count) : (gi += 1) {
+            const vi: usize = self.basin_g_to_visit[gi];
+            const k_dev_base: usize = @intFromPtr(self.k_cache[vi].?);
+            const v_dev_base: usize = @intFromPtr(self.v_cache[vi].?);
+            const ks_dev_base: usize = @intFromPtr(self.k_scale[vi].?);
+            const vs_dev_base: usize = @intFromPtr(self.v_scale[vi].?);
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_k_h[gi] + h_k_off), @ptrFromInt(k_dev_base + r_k_off), rem_k_bytes, self.stream));
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_v_h[gi] + h_k_off), @ptrFromInt(v_dev_base + r_k_off), rem_k_bytes, self.stream));
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_ks_h[gi] + h_s_off), @ptrFromInt(ks_dev_base + r_s_off), rem_s_bytes, self.stream));
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_vs_h[gi] + h_s_off), @ptrFromInt(vs_dev_base + r_s_off), rem_s_bytes, self.stream));
+        }
+    }
+
+    /// Re-populate VRAM tail rings from pinned host cold KV [pos - tail .. pos), reset hot slabs, and re-seal/prime.
+    fn basin_restore_to_pos(self: *Engine, token_count: u32) void {
+        if (!self.basin_enabled) return;
+        const tail_n: u32 = @min(token_count, basin_tail_cap);
+        const tail_start: u32 = token_count - tail_n;
+        if (tail_n > 0) {
+            var gi: usize = 0;
+            while (gi < basin_global_visit_count) : (gi += 1) {
+                const vi_g: usize = self.basin_g_to_visit[gi];
+                const d_k_off: usize = @as(usize, tail_start) * (constants.kv_dim / 2);
+                const d_s_off: usize = @as(usize, tail_start) * constants.kv_q4_scales_per_token * 2;
+                cuda.squid_launch_basin_copy_q4_to_ring(
+                    @ptrFromInt(@intFromPtr(self.basin_host_k_d[gi].?) + d_k_off),
+                    @ptrFromInt(@intFromPtr(self.basin_host_v_d[gi].?) + d_k_off),
+                    @ptrFromInt(@intFromPtr(self.basin_host_ks_d[gi].?) + d_s_off),
+                    @ptrFromInt(@intFromPtr(self.basin_host_vs_d[gi].?) + d_s_off),
+                    self.k_cache[vi_g].?,
+                    self.v_cache[vi_g].?,
+                    self.k_scale[vi_g].?,
+                    self.v_scale[vi_g].?,
+                    @intCast(tail_start),
+                    @intCast(tail_n),
+                    @intCast(basin_tail_cap),
+                    self.stream,
+                );
+            }
+        }
+        self.basin_reset();
+        self.basin_seal_and_prime(token_count);
+    }
+
+    /// Flush & seal any newly completed 16-token blocks in [basin_sealed_blks .. pos >> 4)
+    /// from VRAM tail_ring into pinned host cold KV + GPU Quest INT8 index.
+    /// Zero work on 15 out of 16 tokens; ~10 us once every 16 tokens.
+    fn basin_flush_and_seal_to(self: *Engine, pos: u32) void {
+        if (!self.basin_enabled) return;
+        const target_blks: u32 = pos >> 4;
+        if (target_blks <= self.basin_sealed_blks) return;
+        const start_blk: u32 = self.basin_sealed_blks;
+        const n_blks: u32 = target_blks - start_blk;
+        const blk_k_bytes: usize = basin_block_tokens * (constants.kv_dim / 2);
+        const blk_s_bytes: usize = basin_block_tokens * constants.kv_q4_scales_per_token * 2;
+        var gi: usize = 0;
+        while (gi < basin_global_visit_count) : (gi += 1) {
+            const vi: usize = self.basin_g_to_visit[gi];
+            const k_dev_base: usize = @intFromPtr(self.k_cache[vi].?);
+            const v_dev_base: usize = @intFromPtr(self.v_cache[vi].?);
+            const ks_dev_base: usize = @intFromPtr(self.k_scale[vi].?);
+            const vs_dev_base: usize = @intFromPtr(self.v_scale[vi].?);
+            var blk: u32 = start_blk;
+            while (blk < target_blks) : (blk += 1) {
+                const tok0: u32 = blk * basin_block_tokens;
+                const r_slot: u32 = tok0 % basin_tail_cap;
+                const r_k_off: usize = @as(usize, r_slot) * (constants.kv_dim / 2);
+                const r_s_off: usize = @as(usize, r_slot) * constants.kv_q4_scales_per_token * 2;
+                const h_k_off: usize = @as(usize, tok0) * (constants.kv_dim / 2);
+                const h_s_off: usize = @as(usize, tok0) * constants.kv_q4_scales_per_token * 2;
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_k_h[gi] + h_k_off), @ptrFromInt(k_dev_base + r_k_off), blk_k_bytes, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_v_h[gi] + h_k_off), @ptrFromInt(v_dev_base + r_k_off), blk_k_bytes, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_ks_h[gi] + h_s_off), @ptrFromInt(ks_dev_base + r_s_off), blk_s_bytes, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_vs_h[gi] + h_s_off), @ptrFromInt(vs_dev_base + r_s_off), blk_s_bytes, self.stream));
+            }
+            cuda.squid_launch_basin_seal_quest_from_q4(
+                self.k_cache[vi].?,
+                self.k_scale[vi].?,
+                @intCast(basin_tail_cap),
+                @intCast(start_blk),
+                @intCast(n_blks),
+                @intCast(self.basin_m_blks),
+                self.basin_idx_kmin[gi],
+                self.basin_idx_kmax[gi],
+                self.basin_idx_smin[gi],
+                self.basin_idx_smax[gi],
+                self.stream,
+            );
+        }
+        self.basin_sealed_blks = target_blks;
+    }
+
+    /// After batched prefill reaches `pos` (where host cold KV already holds [0..pos)),
+    /// seal any unsealed blocks into Quest INT8 and prime all W_BLKS hot slots via UVA gather.
+    fn basin_seal_and_prime(self: *Engine, pos: u32) void {
+        if (!self.basin_enabled) return;
+        const total_blks: u32 = pos >> 4;
+        if (total_blks > self.basin_sealed_blks) {
+            const start_blk: u32 = self.basin_sealed_blks;
+            const n_blks: u32 = total_blks - start_blk;
+            var gi: usize = 0;
+            while (gi < basin_global_visit_count) : (gi += 1) {
+                cuda.squid_launch_basin_seal_quest_from_q4(
+                    self.basin_host_k_d[gi].?,
+                    self.basin_host_ks_d[gi].?,
+                    @intCast(self.context_tokens_max),
+                    @intCast(start_blk),
+                    @intCast(n_blks),
+                    @intCast(self.basin_m_blks),
+                    self.basin_idx_kmin[gi],
+                    self.basin_idx_kmax[gi],
+                    self.basin_idx_smin[gi],
+                    self.basin_idx_smax[gi],
+                    self.stream,
+                );
+            }
+            self.basin_sealed_blks = total_blks;
+        }
+        if (pos <= constants.rel_extent) return;
+        const tail_start: u32 = (pos - constants.rel_extent + 1) & ~@as(u32, 15);
+        const elig_end: u32 = tail_start >> 4;
+        if (elig_end == 0) return;
+        const target_fill: u32 = @min(elig_end, self.basin_cfg.w_blks);
+        const passes: u32 = (target_fill + basin_c_stride - 1) / basin_c_stride;
+        var gi: usize = 0;
+        while (gi < basin_global_visit_count) : (gi += 1) {
+            var p: u32 = 0;
+            while (p < passes) : (p += 1) {
+                cuda.squid_launch_basin_lookahead(
+                    self.basin_q_snap[gi],
+                    self.basin_idx_kmin[gi],
+                    self.basin_idx_kmax[gi],
+                    self.basin_idx_smin[gi],
+                    self.basin_idx_smax[gi],
+                    self.basin_scores,
+                    self.basin_g2c[gi],
+                    self.basin_c2g[gi],
+                    self.basin_lrs[gi],
+                    self.basin_admit_src[gi],
+                    self.basin_admit_dst[gi],
+                    self.basin_step_h[gi],
+                    self.basin_host_k_d[gi].?,
+                    self.basin_host_v_d[gi].?,
+                    self.basin_host_ks_d[gi].?,
+                    self.basin_host_vs_d[gi].?,
+                    self.basin_hot_k[gi].?,
+                    self.basin_hot_v[gi].?,
+                    self.basin_hot_ks[gi].?,
+                    self.basin_hot_vs[gi].?,
+                    1,
+                    @intCast(self.basin_m_blks),
+                    @intCast(self.basin_cfg.w_blks),
+                    @intCast(basin_c_stride),
+                    @intCast(basin_c_stride),
+                    @intCast(elig_end),
+                    null,
+                    self.basin_cfg.alpha,
+                    self.basin_cfg.cofetch,
+                    self.stream,
+                );
+            }
+        }
     }
 
     /// Allocate static host-RAM prefix KV cache (zero extra VRAM, zero malloc per request).
@@ -2245,11 +2676,12 @@ pub const Engine = struct {
         if (self.ds_f_ring != null) {
             var ml: u32 = 0;
             while (ml < constants.mtp_layer_count) : (ml += 1) {
-                if (constants.is_mtp_local_layer(ml)) {
-                    h = tiger.hash_update_u64(h, @intCast(self.ds_kv_cap[ml]));
-                }
+                h = tiger.hash_update_u64(h, @intCast(self.ds_kv_cap[ml]));
             }
+            h = tiger.hash_update_u64(h, @intCast(self.ds_ring_sink));
         }
+        h = tiger.hash_update_u64(h, @intFromBool(self.basin_enabled));
+        if (self.basin_enabled) h = tiger.hash_update_u64(h, self.basin_cfg.w_blks);
         return h;
     }
 
@@ -2286,6 +2718,9 @@ pub const Engine = struct {
             while (ml < constants.mtp_layer_count) : (ml += 1) {
                 if (constants.is_mtp_local_layer(ml)) {
                     total += 2 * @as(usize, @intCast(self.ds_kv_cap[ml])) * constants.kv_dim * 2;
+                } else if (self.ds_ring_sink > 0) {
+                    const dsz = global_kv_bytes_for_tokens(self.kv_format, @intCast(self.ds_kv_cap[ml]));
+                    total += 2 * (dsz.data + dsz.scale);
                 }
             }
             total += constants.sconv_ring_slots * constants.hidden_dim * 4;
@@ -2298,7 +2733,7 @@ pub const Engine = struct {
         return switch (kv_format) {
             .bf16 => .{ .data = tc * constants.kv_dim * 2, .scale = 0 },
             .fp8 => .{ .data = tc * constants.kv_dim, .scale = tc * constants.kv_head_count * 2 },
-            .q4 => .{ .data = tc * (constants.kv_dim / 2), .scale = tc * constants.kv_q4_scales_per_token * 2 },
+            .q4, .wht_q4 => .{ .data = tc * (constants.kv_dim / 2), .scale = tc * constants.kv_q4_scales_per_token * 2 },
         };
     }
 
@@ -2311,7 +2746,7 @@ pub const Engine = struct {
                 total += 2 * sz.data + 2 * sz.scale;
             }
         }
-        if (self.ds_f_ring != null) {
+        if (self.ds_f_ring != null and self.ds_ring_sink == 0) {
             const ds_tokens: u32 = @min(token_count, @as(u32, @intCast(self.ds_kv_cap[1])));
             const dsz = global_kv_bytes_for_tokens(self.kv_format, ds_tokens);
             total += 2 * dsz.data + 2 * dsz.scale; // DSpark layer 1 (global)
@@ -2360,6 +2795,18 @@ pub const Engine = struct {
                     off += kv_bytes;
                     tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(dst[off..].ptr), self.ds_v_cache[ml].?, kv_bytes, self.stream));
                     off += kv_bytes;
+                } else if (self.ds_ring_sink > 0) {
+                    const dsz = global_kv_bytes_for_tokens(self.kv_format, @intCast(self.ds_kv_cap[ml]));
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(dst[off..].ptr), self.ds_k_cache[ml].?, dsz.data, self.stream));
+                    off += dsz.data;
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(dst[off..].ptr), self.ds_v_cache[ml].?, dsz.data, self.stream));
+                    off += dsz.data;
+                    if (dsz.scale > 0) {
+                        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(dst[off..].ptr), self.ds_k_scale[ml].?, dsz.scale, self.stream));
+                        off += dsz.scale;
+                        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(dst[off..].ptr), self.ds_v_scale[ml].?, dsz.scale, self.stream));
+                        off += dsz.scale;
+                    }
                 }
             }
             const fr_bytes: usize = constants.sconv_ring_slots * constants.hidden_dim * 4;
@@ -2367,6 +2814,7 @@ pub const Engine = struct {
             off += fr_bytes;
         }
         tiger.assert(off == self.prefix_cache.local_state_bytes);
+        if (self.basin_enabled) self.basin_flush_partial_tail(pos);
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
         ckpt.pos = pos;
         ckpt.valid = true;
@@ -2418,6 +2866,18 @@ pub const Engine = struct {
                     off += kv_bytes;
                     tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_v_cache[ml].?, @ptrCast(src[off..].ptr), kv_bytes, self.stream));
                     off += kv_bytes;
+                } else if (self.ds_ring_sink > 0) {
+                    const dsz = global_kv_bytes_for_tokens(self.kv_format, @intCast(self.ds_kv_cap[ml]));
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_k_cache[ml].?, @ptrCast(src[off..].ptr), dsz.data, self.stream));
+                    off += dsz.data;
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_v_cache[ml].?, @ptrCast(src[off..].ptr), dsz.data, self.stream));
+                    off += dsz.data;
+                    if (dsz.scale > 0) {
+                        tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_k_scale[ml].?, @ptrCast(src[off..].ptr), dsz.scale, self.stream));
+                        off += dsz.scale;
+                        tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_v_scale[ml].?, @ptrCast(src[off..].ptr), dsz.scale, self.stream));
+                        off += dsz.scale;
+                    }
                 }
             }
             const fr_bytes: usize = constants.sconv_ring_slots * constants.hidden_dim * 4;
@@ -2436,10 +2896,41 @@ pub const Engine = struct {
         tiger.assert(token_count > 0 and token_count <= self.context_tokens_max);
         const sz = global_kv_bytes_for_tokens(self.kv_format, token_count);
         var off: usize = 0;
+        if (self.basin_enabled and save_d2h) {
+            self.basin_flush_partial_tail(token_count);
+            tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+        }
 
         var vi: u32 = 0;
         while (vi < constants.visit_count) : (vi += 1) {
             if (!self.schedule[vi].is_global) continue;
+            if (self.basin_enabled) {
+                const gi: usize = @intCast(self.basin_visit_to_g[vi]);
+                if (save_d2h) {
+                    @memcpy(buf[off .. off + sz.data], self.basin_host_k_h[gi][0..sz.data]);
+                    off += sz.data;
+                    @memcpy(buf[off .. off + sz.data], self.basin_host_v_h[gi][0..sz.data]);
+                    off += sz.data;
+                    if (sz.scale > 0) {
+                        @memcpy(buf[off .. off + sz.scale], self.basin_host_ks_h[gi][0..sz.scale]);
+                        off += sz.scale;
+                        @memcpy(buf[off .. off + sz.scale], self.basin_host_vs_h[gi][0..sz.scale]);
+                        off += sz.scale;
+                    }
+                } else {
+                    @memcpy(self.basin_host_k_h[gi][0..sz.data], buf[off .. off + sz.data]);
+                    off += sz.data;
+                    @memcpy(self.basin_host_v_h[gi][0..sz.data], buf[off .. off + sz.data]);
+                    off += sz.data;
+                    if (sz.scale > 0) {
+                        @memcpy(self.basin_host_ks_h[gi][0..sz.scale], buf[off .. off + sz.scale]);
+                        off += sz.scale;
+                        @memcpy(self.basin_host_vs_h[gi][0..sz.scale], buf[off .. off + sz.scale]);
+                        off += sz.scale;
+                    }
+                }
+                continue;
+            }
             if (save_d2h) {
                 tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.k_cache[vi].?, sz.data, self.stream));
                 off += sz.data;
@@ -2464,7 +2955,7 @@ pub const Engine = struct {
                 }
             }
         }
-        if (self.ds_f_ring != null) {
+        if (self.ds_f_ring != null and self.ds_ring_sink == 0) {
             const ds_tokens: u32 = @min(token_count, @as(u32, @intCast(self.ds_kv_cap[1])));
             const dsz = global_kv_bytes_for_tokens(self.kv_format, ds_tokens);
             if (save_d2h) {
@@ -2492,6 +2983,9 @@ pub const Engine = struct {
             }
         }
         tiger.assert(off <= buf.len);
+        if (self.basin_enabled and !save_d2h) {
+            self.basin_restore_to_pos(token_count);
+        }
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
     }
 
@@ -2767,6 +3261,7 @@ pub const Engine = struct {
                         start_pos = live_best_pos;
                         if (!live_matched_live) {
                             self.restore_local_state_checkpoint(live_best_slot.?);
+                            if (self.basin_enabled) self.basin_restore_to_pos(start_pos);
                         }
                         self.current_position = @intCast(start_pos);
                         tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_pos), @ptrCast(&self.current_position), @sizeOf(i32), self.stream));
@@ -2997,6 +3492,7 @@ pub const Engine = struct {
                 stats.generated_tokens += 1;
                 stats.last_token_id = tok;
                 self.current_position += 1;
+                if (self.basin_enabled) self.basin_flush_and_seal_to(@intCast(self.current_position));
                 if (self.dcache_adapt_n > 0 and stats.generated_tokens % self.dcache_adapt_n == 0) self.adapt_decode_cache();
                 if (on_token) |cb| {
                     if (!cb(callback_context.?, tok)) break;
@@ -3027,7 +3523,7 @@ pub const Engine = struct {
                     tiger.assert_cuda(cuda.squid_cuda_graph_launch(self.spec_graph_exec[num_drafts].?, self.stream));
                 } else {
                     self.dbank_use = self.dbank_layer >= 0 or self.dcache_n > 0;
-                    cuda.squid_launch_dspark_draft(w.embed.?, w.embed_norm.?, &w.dspark, self.d_anchor, self.d_pos, @intCast(num_drafts), &self.ds_k_cache, &self.ds_v_cache, &ds_ks_const, &ds_vs_const, &self.ds_kv_cap, @intFromEnum(self.kv_format), self.split_buf, self.ds_f_ring.?, self.ds_ws, self.d_drafts, null, self.stream);
+                    cuda.squid_launch_dspark_draft(w.embed.?, w.embed_norm.?, &w.dspark, self.d_anchor, self.d_pos, @intCast(num_drafts), &self.ds_k_cache, &self.ds_v_cache, &ds_ks_const, &ds_vs_const, &self.ds_kv_cap, self.ds_ring_sink, @intFromEnum(self.kv_format), self.split_buf, self.ds_f_ring.?, self.ds_ws, self.d_drafts, null, self.stream);
                     cuda.squid_launch_assemble_verify_tokens(self.d_anchor, self.d_drafts, self.d_tokens, @intCast(num_drafts), self.stream);
                     self.record_target_forward(batch, true, true);
                     cuda.squid_launch_spec_verify(self.d_next_tokens, self.d_drafts, batch, self.d_accepted, self.d_num_acc, self.d_pos, self.d_anchor, self.stream);
@@ -3060,6 +3556,7 @@ pub const Engine = struct {
                 stats.total_drafts += @intCast(width - 1);
                 stats.total_accepted += (n_acc - 1);
                 self.current_position += n_acc_i32;
+                if (self.basin_enabled) self.basin_flush_and_seal_to(@intCast(self.current_position));
 
                 const gen_before: u32 = stats.generated_tokens;
                 var stop_now: bool = false;
@@ -3147,6 +3644,7 @@ pub const Engine = struct {
                 stats.total_drafts += @intCast(chosen_w_i32 - 1);
                 stats.total_accepted += (n_acc - 1);
                 self.current_position += n_acc_i32;
+                if (self.basin_enabled) self.basin_flush_and_seal_to(@intCast(self.current_position));
 
                 var stop_now: bool = false;
                 var idx: u32 = 0;
@@ -3193,6 +3691,7 @@ pub const Engine = struct {
                         &ds_ks_const,
                         &ds_vs_const,
                         &self.ds_kv_cap,
+                        self.ds_ring_sink,
                         @intFromEnum(self.kv_format),
                         self.split_buf,
                         self.ds_f_ring.?,
@@ -3229,6 +3728,7 @@ pub const Engine = struct {
                 stats.total_drafts += num_drafts;
                 stats.total_accepted += (n_acc - 1);
                 self.current_position += n_acc_i32;
+                if (self.basin_enabled) self.basin_flush_and_seal_to(@intCast(self.current_position));
 
                 var stop_now: bool = false;
                 var idx: u32 = 0;
@@ -3364,6 +3864,7 @@ pub const Engine = struct {
         }
         self.stage_lend_end();
         if (self.dcache_tail_on > 0) self.dcache_tail_guard(@max(end_i, self.prefill_guard_hi));
+        if (self.basin_enabled) self.basin_seal_and_prime(i);
         if (self.use_graphs and end_i - i >= constants.mtp_block_size_max and !self.images_overlap(i, end_i - i)) {
             const pgraph = self.prefill_b8_graph_exec[if (use_mtp) 1 else 0].?;
             tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_pos), @ptrCast(&self.current_position), @sizeOf(i32), self.stream));
@@ -3376,6 +3877,7 @@ pub const Engine = struct {
                 ));
                 tiger.assert_cuda(cuda.squid_cuda_graph_launch(pgraph, self.stream));
                 self.current_position += constants.mtp_block_size_max;
+                if (self.basin_enabled) self.basin_flush_and_seal_to(@intCast(self.current_position));
                 i += constants.mtp_block_size_max;
             }
         }
@@ -3388,6 +3890,7 @@ pub const Engine = struct {
             self.record_target_forward(@intCast(batch), use_mtp, is_last);
             self.img_inject_pos = -1;
             self.current_position += @intCast(batch);
+            if (self.basin_enabled) self.basin_flush_and_seal_to(@intCast(self.current_position));
             i += batch;
         }
         return i;
@@ -3410,6 +3913,7 @@ pub const Engine = struct {
         }
         self.stage_lend_end();
         if (self.dcache_tail_on > 0) self.dcache_tail_guard(@max(prompt_len, self.prefill_guard_hi));
+        if (self.basin_enabled) self.basin_seal_and_prime(i);
         if (cpu_tail) return self.prefill_tail_cpu(prompt, i, prompt_len, use_mtp);
         if (self.use_graphs and prompt_len - i > constants.mtp_block_size_max and !self.images_overlap(i, prompt_len - i)) {
             const pgraph = self.prefill_b8_graph_exec[if (use_mtp) 1 else 0].?;
@@ -3423,6 +3927,7 @@ pub const Engine = struct {
                 ));
                 tiger.assert_cuda(cuda.squid_cuda_graph_launch(pgraph, self.stream));
                 self.current_position += constants.mtp_block_size_max;
+                if (self.basin_enabled) self.basin_flush_and_seal_to(@intCast(self.current_position));
                 i += constants.mtp_block_size_max;
             }
         }
@@ -3436,6 +3941,7 @@ pub const Engine = struct {
             self.record_target_forward(@intCast(batch), use_mtp, is_last);
             self.img_inject_pos = -1;
             self.current_position += @intCast(batch);
+            if (self.basin_enabled) self.basin_flush_and_seal_to(@intCast(self.current_position));
             i += batch;
             last_batch = batch;
         }
@@ -3472,6 +3978,7 @@ pub const Engine = struct {
             tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
             if (self.dcache_npend > 0) self.dcache_fill_poll();
             self.current_position += @intCast(batch);
+            if (self.basin_enabled) self.basin_flush_and_seal_to(@intCast(self.current_position));
             i += batch;
             last_batch = batch;
         }
@@ -3695,7 +4202,124 @@ pub const Engine = struct {
             // 3. BATCHED Causal sconv + KV store + Blackwell Tensor Core FlashAttention!
             // Global layers: 1-shot batched B<=512 (Q_TOK=32 -> 96 queries/CTA, 128 CTAs = 1 wave!).
             // Local layers: B_sub<=256 (Q_TOK=16 -> 48 queries/CTA, 128 CTAs = 1 wave, 100% ring-safe with kv_cap=1280!).
-            if (v.is_global) {
+            if (v.is_global and self.basin_enabled) {
+                const gi: usize = @intCast(self.basin_visit_to_g[vi]);
+                const pa = constants.vram_alignment_bytes;
+                const base: usize = @intFromPtr(self.p_moe_act_h);
+                const o_bytes: u64 = tiger.align_up_u64(@as(u64, self.prefill_cap) * constants.query_dim * 4, pa);
+                const md_bytes: u64 = tiger.align_up_u64(@as(u64, self.prefill_cap) * constants.head_count * 4, pa);
+                const o_acc: [*]f32 = @ptrFromInt(base);
+                const m_acc: [*]f32 = @ptrFromInt(base + @as(usize, @intCast(o_bytes)));
+                const d_acc: [*]f32 = @ptrFromInt(base + @as(usize, @intCast(o_bytes + md_bytes)));
+                const t_off0: u64 = o_bytes + 2 * md_bytes;
+                const tk_bytes: u64 = tiger.align_up_u64(@as(u64, basin_prefill_tile_toks) * (constants.kv_dim / 2), pa);
+                const ts_bytes: u64 = tiger.align_up_u64(@as(u64, basin_prefill_tile_toks) * constants.kv_q4_scales_per_token * 2, pa);
+                const tile_k: *anyopaque = @ptrFromInt(base + @as(usize, @intCast(t_off0)));
+                const tile_v: *anyopaque = @ptrFromInt(base + @as(usize, @intCast(t_off0 + tk_bytes)));
+                const tile_ks: *anyopaque = @ptrFromInt(base + @as(usize, @intCast(t_off0 + 2 * tk_bytes)));
+                const tile_vs: *anyopaque = @ptrFromInt(base + @as(usize, @intCast(t_off0 + 2 * tk_bytes + ts_bytes)));
+
+                // 1. Write chunk [0..chunk_len) linearly into VRAM tile_k/v (kv_cap = -1 preserves exact log-pos tau!)
+                cuda.squid_launch_prefill_global_sconv_prep_store(
+                    self.p_qrgs,
+                    self.p_k_proj,
+                    self.p_v_proj,
+                    in_kh,
+                    in_vh,
+                    lw.k_sconv_w.?,
+                    lw.v_sconv_w.?,
+                    lw.k_sconv_proj.?,
+                    lw.v_sconv_proj.?,
+                    self.k_ring[vi],
+                    self.v_ring[vi],
+                    lw.q_clip_scale.?,
+                    lw.rel_clip_scale.?,
+                    tile_k,
+                    tile_v,
+                    tile_ks,
+                    tile_vs,
+                    @intFromEnum(constants.KVFormat.q4),
+                    -1,
+                    self.p_ctrl_d,
+                    self.p_w_f16,
+                    b_i32,
+                    &self.p_pos_vec[0],
+                    self.stream,
+                );
+                // 2. Snapshot last token's Q of this chunk for post-prefill hot-slab priming
+                const last_q_ptr = self.p_qrgs + @as(usize, chunk_len - 1) * constants.qrgs_out_dim;
+                cuda.squid_launch_basin_snapshot_q(last_q_ptr, self.basin_q_snap[gi], 1, self.stream);
+
+                // 3. DMA [0..chunk_len) from VRAM staging to pinned host cold KV (13.3 GB/s coalesced!)
+                const c_k_bytes: usize = @as(usize, chunk_len) * (constants.kv_dim / 2);
+                const c_s_bytes: usize = @as(usize, chunk_len) * constants.kv_q4_scales_per_token * 2;
+                const h_k_off: usize = @as(usize, start_i) * (constants.kv_dim / 2);
+                const h_s_off: usize = @as(usize, start_i) * constants.kv_q4_scales_per_token * 2;
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_k_h[gi] + h_k_off), tile_k, c_k_bytes, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_v_h[gi] + h_k_off), tile_v, c_k_bytes, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_ks_h[gi] + h_s_off), tile_ks, c_s_bytes, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.basin_host_vs_h[gi] + h_s_off), tile_vs, c_s_bytes, self.stream));
+
+                // 4. Copy trailing min(chunk_len, basin_tail_cap) tokens into VRAM tail_ring[vi]
+                const keep_n: u32 = @min(chunk_len, basin_tail_cap);
+                const skip_n: u32 = chunk_len - keep_n;
+                const sk_off: usize = @as(usize, skip_n) * (constants.kv_dim / 2);
+                const ss_off: usize = @as(usize, skip_n) * constants.kv_q4_scales_per_token * 2;
+                cuda.squid_launch_basin_copy_q4_to_ring(
+                    @ptrFromInt(@intFromPtr(tile_k) + sk_off),
+                    @ptrFromInt(@intFromPtr(tile_v) + sk_off),
+                    @ptrFromInt(@intFromPtr(tile_ks) + ss_off),
+                    @ptrFromInt(@intFromPtr(tile_vs) + ss_off),
+                    self.k_cache[vi].?,
+                    self.v_cache[vi].?,
+                    self.k_scale[vi].?,
+                    self.v_scale[vi].?,
+                    @intCast(start_i + skip_n),
+                    @intCast(keep_n),
+                    @intCast(basin_tail_cap),
+                    self.stream,
+                );
+
+                // 5. Exact dense global prefill via 8K-token tiles staged in p_moe_act_h (0 extra VRAM!)
+                const total_kv: u32 = start_i + chunk_len;
+                var kv_base: u32 = 0;
+                while (kv_base < total_kv) {
+                    const tlen: u32 = @min(basin_prefill_tile_toks, total_kv - kv_base);
+                    const is_first: i32 = if (kv_base == 0) 1 else 0;
+                    const is_last: i32 = if (kv_base + tlen >= total_kv) 1 else 0;
+                    // On chunk 0 (start_i == 0, total_kv <= tile_toks), tile_k/v already hold [0..total_kv)!
+                    if (!(start_i == 0 and kv_base == 0 and total_kv <= basin_prefill_tile_toks)) {
+                        const tk_copy: usize = @as(usize, tlen) * (constants.kv_dim / 2);
+                        const ts_copy: usize = @as(usize, tlen) * constants.kv_q4_scales_per_token * 2;
+                        const bk_off: usize = @as(usize, kv_base) * (constants.kv_dim / 2);
+                        const bs_off: usize = @as(usize, kv_base) * constants.kv_q4_scales_per_token * 2;
+                        tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(tile_k, @ptrCast(self.basin_host_k_h[gi] + bk_off), tk_copy, self.stream));
+                        tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(tile_v, @ptrCast(self.basin_host_v_h[gi] + bk_off), tk_copy, self.stream));
+                        tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(tile_ks, @ptrCast(self.basin_host_ks_h[gi] + bs_off), ts_copy, self.stream));
+                        tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(tile_vs, @ptrCast(self.basin_host_vs_h[gi] + bs_off), ts_copy, self.stream));
+                    }
+                    cuda.squid_launch_basin_prefill_flash_attn_tiled(
+                        self.p_qrgs,
+                        lw.rel_logits_proj.?,
+                        tile_k,
+                        tile_v,
+                        tile_ks,
+                        tile_vs,
+                        @intCast(kv_base),
+                        @intCast(tlen),
+                        is_first,
+                        is_last,
+                        o_acc,
+                        m_acc,
+                        d_acc,
+                        self.p_attn_gated_h,
+                        b_i32,
+                        &self.p_pos_vec[0],
+                        self.stream,
+                    );
+                    kv_base += tlen;
+                }
+            } else if (v.is_global) {
                 cuda.squid_launch_prefill_global_sconv_prep_store(
                     self.p_qrgs,
                     self.p_k_proj,
@@ -4009,6 +4633,7 @@ pub const Engine = struct {
                     &self.ds_k_scale,
                     &self.ds_v_scale,
                     &self.ds_kv_cap,
+                    self.ds_ring_sink,
                     @intFromEnum(self.kv_format),
                     self.ds_f_ring.?,
                     self.ds_mix,
@@ -4067,7 +4692,7 @@ pub const Engine = struct {
             const data_bytes: usize = @intCast(switch (self.kv_format) {
                 .bf16 => cap * constants.kv_dim * 2,
                 .fp8 => cap * constants.kv_dim,
-                .q4 => cap * (constants.kv_dim / 2),
+                .q4, .wht_q4 => cap * (constants.kv_dim / 2),
             });
             tiger.assert_cuda(cuda.squid_cuda_memset_async(self.k_cache[vi].?, 0, data_bytes, self.stream));
             tiger.assert_cuda(cuda.squid_cuda_memset_async(self.v_cache[vi].?, 0, data_bytes, self.stream));
@@ -4085,7 +4710,7 @@ pub const Engine = struct {
             const data_bytes: usize = @intCast(switch (self.kv_format) {
                 .bf16 => cap * constants.kv_dim * 2,
                 .fp8 => cap * constants.kv_dim,
-                .q4 => cap * (constants.kv_dim / 2),
+                .q4, .wht_q4 => cap * (constants.kv_dim / 2),
             });
             tiger.assert_cuda(cuda.squid_cuda_memset_async(self.ds_k_cache[1].?, 0, data_bytes, self.stream));
             tiger.assert_cuda(cuda.squid_cuda_memset_async(self.ds_v_cache[1].?, 0, data_bytes, self.stream));
@@ -4172,7 +4797,7 @@ pub const Engine = struct {
                 ks_out.* = self.arena.alloc_raw(scale_bytes);
                 vs_out.* = self.arena.alloc_raw(scale_bytes);
             },
-            .q4 => {
+            .q4, .wht_q4 => {
                 const data_bytes = cap * (constants.kv_dim / 2);
                 const scale_bytes = cap * constants.kv_q4_scales_per_token * 2;
                 k_out.* = self.arena.alloc_raw(data_bytes);
@@ -4448,23 +5073,96 @@ pub const Engine = struct {
                 );
             }
 
-            cuda.squid_launch_relative_attention_gated(
-                self.qrgs,
-                lw.rel_logits_proj.?,
-                self.k_cache[vi].?,
-                self.v_cache[vi].?,
-                self.k_scale[vi],
-                self.v_scale[vi],
-                if (v.is_global) @intFromEnum(self.kv_format) else @intFromEnum(self.local_kv_format),
-                self.split_buf,
-                if (use_half_dense) null else self.attn_gated,
-                if (use_half_dense) self.attn_gated_h else null,
-                self.kv_cap[vi],
-                if (v.is_global) 0 else constants.swa_window_tokens,
-                batch_size,
-                self.d_pos,
-                self.stream,
-            );
+            if (v.is_global and self.basin_enabled) {
+                const gi: usize = @intCast(self.basin_visit_to_g[vi]);
+                // 1. Snapshot Q for asynchronous lookahead scoring on basin_stream
+                cuda.squid_launch_basin_snapshot_q(self.qrgs, self.basin_q_snap[gi], batch_size, self.stream);
+                // 2. Bounded-VRAM bulk Split-K attention over per-head hot slab (W_BLKS x 16 tokens)
+                cuda.squid_launch_basin_bulk_attn(
+                    self.qrgs,
+                    self.basin_hot_k[gi].?,
+                    self.basin_hot_v[gi].?,
+                    self.basin_hot_ks[gi].?,
+                    self.basin_hot_vs[gi].?,
+                    self.basin_g2c[gi],
+                    @intCast(self.basin_cfg.w_blks),
+                    batch_size,
+                    self.d_pos,
+                    self.split_buf,
+                    self.stream,
+                );
+                // 3. Fork basin_stream AFTER bulk attn finishes reading hot_k/v to prefetch next step's blocks behind the next 5 SWA layers!
+                tiger.assert_cuda(cuda.squid_cuda_event_record(self.basin_fork_ev.?, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_stream_wait_event(self.basin_stream.?, self.basin_fork_ev.?));
+                cuda.squid_launch_basin_lookahead(
+                    self.basin_q_snap[gi],
+                    self.basin_idx_kmin[gi],
+                    self.basin_idx_kmax[gi],
+                    self.basin_idx_smin[gi],
+                    self.basin_idx_smax[gi],
+                    self.basin_scores,
+                    self.basin_g2c[gi],
+                    self.basin_c2g[gi],
+                    self.basin_lrs[gi],
+                    self.basin_admit_src[gi],
+                    self.basin_admit_dst[gi],
+                    self.basin_step_h[gi],
+                    self.basin_host_k_d[gi].?,
+                    self.basin_host_v_d[gi].?,
+                    self.basin_host_ks_d[gi].?,
+                    self.basin_host_vs_d[gi].?,
+                    self.basin_hot_k[gi].?,
+                    self.basin_hot_v[gi].?,
+                    self.basin_hot_ks[gi].?,
+                    self.basin_hot_vs[gi].?,
+                    batch_size,
+                    @intCast(self.basin_m_blks),
+                    @intCast(self.basin_cfg.w_blks),
+                    @intCast(self.basin_cfg.cap_c),
+                    @intCast(basin_c_stride),
+                    -1,
+                    self.d_pos,
+                    self.basin_cfg.alpha,
+                    self.basin_cfg.cofetch,
+                    self.basin_stream.?,
+                );
+                // 4. Exact local tail (block-aligned window = -1) + online softmax merge with bulk split_buf!
+                cuda.squid_launch_relative_attention_gated(
+                    self.qrgs,
+                    lw.rel_logits_proj.?,
+                    self.k_cache[vi].?,
+                    self.v_cache[vi].?,
+                    self.k_scale[vi],
+                    self.v_scale[vi],
+                    @intFromEnum(self.kv_format),
+                    self.split_buf,
+                    if (use_half_dense) null else self.attn_gated,
+                    if (use_half_dense) self.attn_gated_h else null,
+                    self.kv_cap[vi],
+                    -1,
+                    batch_size,
+                    self.d_pos,
+                    self.stream,
+                );
+            } else {
+                cuda.squid_launch_relative_attention_gated(
+                    self.qrgs,
+                    lw.rel_logits_proj.?,
+                    self.k_cache[vi].?,
+                    self.v_cache[vi].?,
+                    self.k_scale[vi],
+                    self.v_scale[vi],
+                    if (v.is_global) @intFromEnum(self.kv_format) else @intFromEnum(self.local_kv_format),
+                    self.split_buf,
+                    if (use_half_dense) null else self.attn_gated,
+                    if (use_half_dense) self.attn_gated_h else null,
+                    self.kv_cap[vi],
+                    if (v.is_global) 0 else constants.swa_window_tokens,
+                    batch_size,
+                    self.d_pos,
+                    self.stream,
+                );
+            }
 
             // B = 1 nvfp4: o_proj is computed inside the mega_attn_post_mlp_in launch below (SQUID_OPROJ_POST_FUSED).
             const oproj_fused = self.oproj_post_fused and batch_size == 1 and use_half_dense and
@@ -4723,6 +5421,7 @@ pub const Engine = struct {
                     &self.ds_k_scale,
                     &self.ds_v_scale,
                     &self.ds_kv_cap,
+                    self.ds_ring_sink,
                     @intFromEnum(self.kv_format),
                     self.ds_f_ring.?,
                     self.ds_mix,
@@ -4757,6 +5456,7 @@ pub const Engine = struct {
                 &self.ds_k_scale,
                 &self.ds_v_scale,
                 &self.ds_kv_cap,
+                self.ds_ring_sink,
                 @intFromEnum(self.kv_format),
                 self.ds_f_ring.?,
                 self.ds_mix,
@@ -4765,6 +5465,10 @@ pub const Engine = struct {
                 self.d_pos,
                 self.stream,
             );
+        }
+        if (self.basin_enabled) {
+            tiger.assert_cuda(cuda.squid_cuda_event_record(self.basin_join_ev.?, self.basin_stream.?));
+            tiger.assert_cuda(cuda.squid_cuda_stream_wait_event(self.stream, self.basin_join_ev.?));
         }
     }
 
@@ -4810,6 +5514,7 @@ pub const Engine = struct {
             &ds_ks_const,
             &ds_vs_const,
             &self.ds_kv_cap,
+            self.ds_ring_sink,
             @intFromEnum(self.kv_format),
             self.split_buf,
             self.ds_f_ring.?,
@@ -4845,6 +5550,7 @@ pub const Engine = struct {
                 &ds_ks_const,
                 &ds_vs_const,
                 &self.ds_kv_cap,
+                self.ds_ring_sink,
                 @intFromEnum(self.kv_format),
                 self.split_buf,
                 self.ds_f_ring.?,
@@ -4901,6 +5607,32 @@ pub const Engine = struct {
     }
 };
 
+fn compute_basin_vram_bytes(context_tokens_max: u32, cfg: BasinKVConfig) u64 {
+    if (!cfg.enabled) return 0;
+    const a = constants.vram_alignment_bytes;
+    const m64: u64 = (context_tokens_max + basin_block_tokens - 1) / basin_block_tokens;
+    const w_blks64: u64 = cfg.w_blks;
+    const w_tok64: u64 = cfg.resident_tokens;
+    const n_kv: u64 = constants.kv_head_count;
+    const d_head: u64 = constants.head_dim;
+    const hot_data_bytes: u64 = tiger.align_up_u64(n_kv * w_tok64 * (d_head / 2), a);
+    const hot_scale_bytes: u64 = tiger.align_up_u64(n_kv * w_tok64 * constants.kv_q4_groups_per_head * 2, a);
+    const idx_q_bytes: u64 = tiger.align_up_u64(n_kv * m64 * d_head, a);
+    const idx_s_bytes: u64 = tiger.align_up_u64(n_kv * m64 * 4, a);
+    const g2c_bytes: u64 = tiger.align_up_u64(n_kv * w_blks64 * 4, a);
+    const c2g_bytes: u64 = tiger.align_up_u64(n_kv * m64 * 4, a);
+    const admit_bytes: u64 = tiger.align_up_u64(n_kv * basin_c_stride * 4, a);
+    const step_bytes: u64 = tiger.align_up_u64(n_kv * 4, a);
+    const q_snap_bytes: u64 = tiger.align_up_u64(@as(u64, constants.mtp_block_size_max) * constants.query_dim * 4, a);
+
+    var total: u64 = idx_s_bytes; // shared basin_scores
+    const per_g: u64 = 2 * hot_data_bytes + 2 * hot_scale_bytes +
+        2 * idx_q_bytes + 2 * idx_s_bytes +
+        2 * g2c_bytes + c2g_bytes + 2 * admit_bytes + step_bytes + q_snap_bytes;
+    total += per_g * basin_global_visit_count;
+    return total;
+}
+
 fn compute_runtime_vram_bytes(
     schedule: *const [constants.visit_count]constants.VisitInfo,
     context_tokens_max: u32,
@@ -4910,28 +5642,36 @@ fn compute_runtime_vram_bytes(
     prefill_cap: u32,
 ) u64 {
     const a = constants.vram_alignment_bytes;
+    const basin_cfg = basin_kv_config_env();
+    const basin_on: bool = basin_cfg.enabled and (kv_format == .q4 or kv_format == .wht_q4);
+    const eff_kv: constants.KVFormat = if (basin_on) .q4 else kv_format;
     var total: u64 = 0;
 
     var vi: u32 = 0;
     while (vi < constants.visit_count) : (vi += 1) {
         const is_glob = schedule[vi].is_global;
-        const cap: u32 = if (is_glob) context_tokens_max else (constants.swa_window_tokens + prefill_local_attn_sub);
-        const vfmt: constants.KVFormat = if (is_glob) kv_format else local_kv_format_env();
+        const cap: u32 = if (is_glob)
+            (if (basin_on) basin_tail_cap else context_tokens_max)
+        else
+            (constants.swa_window_tokens + prefill_local_attn_sub);
+        const vfmt: constants.KVFormat = if (is_glob) eff_kv else local_kv_format_env();
         total += constants.kv_cache_pair_vram_bytes(cap, vfmt);
         total += 2 * tiger.align_up_u64(constants.sconv_ring_slots * constants.kv_dim * 4, a);
         total += 2 * tiger.align_up_u64(constants.sconv_ring_slots * constants.hidden_dim * 4, a);
     }
+    if (basin_on) {
+        total += compute_basin_vram_bytes(context_tokens_max, basin_cfg);
+    }
 
     if (has_dspark) {
+        const ds_glob = dspark_global_kv_spec(context_tokens_max);
         var ml: u32 = 0;
         while (ml < constants.mtp_layer_count) : (ml += 1) {
             const is_loc = constants.is_mtp_local_layer(ml);
             const cap: u32 = if (is_loc)
                 (constants.swa_window_tokens + constants.mtp_block_size_max)
-            else if (context_tokens_max > 524_288)
-                65_536
             else
-                context_tokens_max;
+                ds_glob.cap;
             const lfmt: constants.KVFormat = if (is_loc) .bf16 else kv_format;
             total += constants.kv_cache_pair_vram_bytes(cap, lfmt);
         }

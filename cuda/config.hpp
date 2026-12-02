@@ -57,6 +57,7 @@ constexpr int MTP_INTERMEDIATE = 9216;
 constexpr int MTP_BLOCK_SIZE = 8; // anchor + 7 drafts
 constexpr int MTP_MAX_DRAFTS = 7;
 constexpr int MTP_MARKOV_RANK = 256;
+constexpr int MTP_DRAFT_RING_SINK = 64;
 constexpr float MTP_ROPE_THETA = 1000000.0f;
 constexpr int MTP_TARGET_VISITS[4] = {5, 23, 41, 48};
 
@@ -79,9 +80,10 @@ enum class QuantMode {
 };
 
 enum class KVFormat {
-    BF16 = 0, // 2.000 B/elem (exact parity)
-    FP8  = 1, // 1.016 B/elem (E4M3 + per-head FP16 scale -> up to 448K context)
-    Q4   = 2  // 0.531 B/elem (signed INT4 [-7..7] + group-64 FP16 scale -> up to 1M context!)
+    BF16   = 0, // 2.000 B/elem (exact parity)
+    FP8    = 1, // 1.016 B/elem (E4M3 + per-head FP16 scale -> up to 448K context)
+    Q4     = 2, // 0.531 B/elem (signed INT4 [-7..7] + group-64 FP16 scale -> up to 1M context!)
+    WHT_Q4 = 3  // 0.531 B/elem (orthogonal RWHT-128 + signed INT4 [-7..7] + group-64 FP16 scale)
 };
 
 // Device-resident sampling config (uploaded via H2D before generate; zero graph rebuild!)
