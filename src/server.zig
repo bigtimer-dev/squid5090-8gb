@@ -16,6 +16,8 @@ const prompt_render_bytes: usize = 8 * 1024 * 1024;
 const response_buffer_bytes: usize = 8 * 1024 * 1024;
 const content_buffer_bytes: usize = 4 * 1024 * 1024;
 const reasoning_buffer_bytes: usize = 4 * 1024 * 1024;
+const tool_raw_buffer_bytes: usize = 2 * 1024 * 1024;
+const tool_store_buffer_bytes: usize = 4 * 1024 * 1024;
 const scratch_string_bytes: usize = 4 * 1024 * 1024;
 const sse_frame_bytes: usize = 64 * 1024;
 const prompt_tokens_max: usize = 1_048_576;
@@ -108,8 +110,8 @@ const ServerBuffers = struct {
             .response_buf = tiger.alloc_host_zeroed(u8, response_buffer_bytes),
             .content_buf = tiger.alloc_host_zeroed(u8, content_buffer_bytes),
             .reasoning_buf = tiger.alloc_host_zeroed(u8, reasoning_buffer_bytes),
-            .tool_raw_buf = tiger.alloc_host_zeroed(u8, 65536),
-            .tool_store_buf = tiger.alloc_host_zeroed(u8, 131072),
+            .tool_raw_buf = tiger.alloc_host_zeroed(u8, tool_raw_buffer_bytes),
+            .tool_store_buf = tiger.alloc_host_zeroed(u8, tool_store_buffer_bytes),
             .scratch_str_buf = tiger.alloc_host_zeroed(u8, scratch_string_bytes),
             .sse_buf = tiger.alloc_host_zeroed(u8, sse_frame_bytes),
             .prompt_tokens = tiger.alloc_host_zeroed(i32, prompt_tokens_max),
@@ -564,7 +566,7 @@ fn handle_chat_completions(
     var req_model: []const u8 = config.model_name;
     var effort_buf: [32]u8 = undefined;
     var effort: []const u8 = config.default_effort;
-    var max_tokens: i32 = 16384;
+    var max_tokens: i32 = 65536;
     var has_max_completion_tokens: bool = false;
     var req_temp: f32 = config.default_temperature;
     var req_top_p: f32 = config.default_top_p;
@@ -772,6 +774,11 @@ fn handle_chat_completions(
         }
         log_images(&stats, imgs.count);
 
+        if (parser.section == .tool and parser.tool_raw_writer.length > 0) {
+            _ = parser.content_writer.try_append_slice(parser.tool_raw_writer.slice());
+            parser.tool_raw_writer.reset();
+        }
+
         const hit_eos: bool = (stats.last_token_id == constants.eos_token_id);
         const finish_reason: []const u8 = if (parser.tool_call_count > 0) "tool_calls" else if (ctx.hit_stop or hit_eos) "stop" else "length";
         const dec_toks: f64 = @floatFromInt(if (stats.generated_tokens > 0) stats.generated_tokens - 1 else 0);
@@ -922,6 +929,20 @@ fn handle_chat_completions(
     if (stops.count > 0 and !sctx.hit_stop and sctx.emitted_len < parser.content_writer.length) {
         const rem = parser.content_writer.slice()[sctx.emitted_len..];
         if (!send_chat_sse_delta(fd, buffers.sse_buf, req_id, created, req_model, .content, rem, null, null)) return;
+    }
+
+    if (parser.section == .tool and parser.tool_raw_writer.length > 0) {
+        const raw_tool = parser.tool_raw_writer.slice();
+        var off: usize = 0;
+        while (off < raw_tool.len) {
+            const take_max = @min(raw_tool.len - off, 8192);
+            const raw_slice = raw_tool[off .. off + take_max];
+            const valid_n = if (off + take_max < raw_tool.len) valid_utf8_prefix_len(raw_slice) else raw_slice.len;
+            const step = if (valid_n > 0) valid_n else raw_slice.len;
+            if (!send_chat_sse_delta(fd, buffers.sse_buf, req_id, created, req_model, .content, raw_tool[off .. off + step], null, null)) return;
+            off += step;
+        }
+        parser.tool_raw_writer.reset();
     }
 
     // Emit streaming OpenAI tool_calls delta chunk(s) before final finish_reason="tool_calls"!
@@ -1216,24 +1237,44 @@ fn send_chat_sse_tool_calls(
     req_model: []const u8,
     parser: *const InklingStreamParser,
 ) bool {
+    const chunk_max: usize = 8192;
     var ti: usize = 0;
     while (ti < parser.tool_call_count) : (ti += 1) {
         const tc = parser.tool_calls[ti];
         const tname = parser.tool_store_writer.buffer[tc.name_offset .. tc.name_offset + tc.name_len];
         const targs = parser.tool_store_writer.buffer[tc.args_offset .. tc.args_offset + tc.args_len];
-        var bw = tiger.ByteWriter.init(sse_buf);
-        bw.append_slice("data: {\"id\":");
-        bw.append_json_escaped(req_id);
-        bw.append_fmt(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
-        bw.append_json_escaped(req_model);
-        bw.append_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_", .{ti});
-        bw.append_slice(&tc.id_hex);
-        bw.append_slice("\",\"type\":\"function\",\"function\":{\"name\":");
-        bw.append_json_escaped(tname);
-        bw.append_slice(",\"arguments\":");
-        bw.append_json_escaped(targs);
-        bw.append_slice("}}]},\"finish_reason\":null}]}\n\n");
-        if (!send_all(fd, bw.slice())) return false;
+        var off: usize = 0;
+        var first: bool = true;
+        while (first or off < targs.len) {
+            const rem = targs.len - off;
+            const take_max = @min(rem, chunk_max);
+            const raw_slice = targs[off .. off + take_max];
+            const valid_n = if (off + take_max < targs.len) valid_utf8_prefix_len(raw_slice) else raw_slice.len;
+            const step = if (valid_n > 0) valid_n else raw_slice.len;
+            const arg_chunk = targs[off .. off + step];
+
+            var bw = tiger.ByteWriter.init(sse_buf);
+            bw.append_slice("data: {\"id\":");
+            bw.append_json_escaped(req_id);
+            bw.append_fmt(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
+            bw.append_json_escaped(req_model);
+            if (first) {
+                bw.append_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_", .{ti});
+                bw.append_slice(&tc.id_hex);
+                bw.append_slice("\",\"type\":\"function\",\"function\":{\"name\":");
+                bw.append_json_escaped(tname);
+                bw.append_slice(",\"arguments\":");
+                bw.append_json_escaped(arg_chunk);
+                bw.append_slice("}}]},\"finish_reason\":null}]}\n\n");
+            } else {
+                bw.append_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":", .{ti});
+                bw.append_json_escaped(arg_chunk);
+                bw.append_slice("}}]},\"finish_reason\":null}]}\n\n");
+            }
+            if (!send_all(fd, bw.slice())) return false;
+            off += step;
+            first = false;
+        }
     }
     return true;
 }
