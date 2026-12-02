@@ -478,6 +478,7 @@ void launch_dspark_commit(
     __half* ctx_ks[MTP_LAYERS], // optional scales for global layer 1
     __half* ctx_vs[MTP_LAYERS],
     int ctx_cap[MTP_LAYERS],
+    int global_ring_sink,
     KVFormat global_kv_fmt,
     float* f_ring,              // [16, HIDDEN] ring buffer of markov context f
     float* scratch_mix,         // [4, B, HIDDEN]
@@ -497,6 +498,7 @@ void launch_dspark_draft(
     const __half* ctx_ks[MTP_LAYERS],
     const __half* ctx_vs[MTP_LAYERS],
     int ctx_cap[MTP_LAYERS],
+    int global_ring_sink,
     KVFormat global_kv_fmt,
     float* split_buf,              // [600000] floats scratch for global Split-K
     const float* f_ring,           // [16, HIDDEN], reads (pos - 1) & 15
@@ -674,5 +676,49 @@ void launch_prefill_moe_down_h(
     float* out_slots,
     int B,
     cudaStream_t stream);
+
+// --- BasinKV Bounded-VRAM Sparse Bulk KV Kernels (kernels_basin.cu) ---
+void launch_basin_seal_quest_from_q4(
+    const void* k_q4, const __half* k_scale, int src_cap,
+    int blk_start, int n_blks, int M,
+    int8_t* idx_kmin, int8_t* idx_kmax, float* idx_smin, float* idx_smax,
+    cudaStream_t stream);
+
+void launch_basin_snapshot_q(
+    const float* qrgs, float* q_snap, int B, cudaStream_t stream);
+
+void launch_basin_lookahead(
+    const float* q_snap,
+    const int8_t* idx_kmin, const int8_t* idx_kmax,
+    const float* idx_smin, const float* idx_smax,
+    float* scores_scratch,
+    int32_t* gpu_to_cpu, int32_t* cpu_to_gpu, int32_t* slot_lrs,
+    int32_t* admit_src, int32_t* admit_dst, int32_t* d_step_per_h,
+    const void* host_k, const void* host_v,
+    const __half* host_ks, const __half* host_vs,
+    void* hot_k, void* hot_v, __half* hot_ks, __half* hot_vs,
+    int B, int M, int W_BLKS, int C_cap, int C_stride,
+    int elig_end_override, const int32_t* d_pos,
+    float alpha, int cofetch_flag, cudaStream_t stream);
+
+void launch_basin_bulk_attn(
+    const float* qrgs,
+    const void* hot_k, const void* hot_v,
+    const __half* hot_ks, const __half* hot_vs,
+    const int32_t* gpu_to_cpu, int W_BLKS,
+    int B, const int32_t* d_pos, float* split_buf, cudaStream_t stream);
+
+void launch_basin_prefill_flash_attn_tiled(
+    const float* qrgs, const __nv_bfloat16* rel_proj,
+    const void* k_tile, const void* v_tile,
+    const __half* ks_tile, const __half* vs_tile,
+    int kv_base_pos, int kv_tile_len, int is_first_tile, int is_last_tile,
+    float* o_acc, float* m_acc, float* d_acc, __half* out_gated_h,
+    int B, const int32_t* d_pos, cudaStream_t stream);
+
+void launch_basin_copy_q4_to_ring(
+    const void* src_k, const void* src_v, const __half* src_ks, const __half* src_vs,
+    void* dst_k, void* dst_v, __half* dst_ks, __half* dst_vs,
+    int pos0, int count, int ring_cap, cudaStream_t stream);
 
 } // namespace squid

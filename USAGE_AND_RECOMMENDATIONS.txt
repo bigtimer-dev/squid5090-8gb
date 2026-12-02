@@ -1,0 +1,213 @@
+================================================================================
+squid5090-8gb — Usage Guide & Recommended Settings (RTX 4060 Laptop 8 GB)
+================================================================================
+
+Target hardware:
+  MSI Thin A15 AI B8VF (or similar 8 GB NVIDIA GPU + AVX-512 x86-64 laptop)
+  - GPU:  RTX 4060 Laptop (sm_89, 8,188 MiB VRAM)
+  - CPU:  Ryzen 9 8945HS (8C/16T, AVX-512 VNNI)
+  - RAM:  32 GB DDR5 (~30 GiB usable)
+  - Link: PCIe 4.0 x8 (~13.3 GB/s DMA)
+
+Supported checkpoints (same Inkling-2-Mini architecture, 24 layers -> 48 visits,
+8 global NoPE visits + 40 SWA-1024 visits, 128 MoE experts/layer, DSpark MTP):
+  - caveling-2-mini-uncensored-squid   (default in run-squid.sh)
+  - inkblot-2-mini-uncensored-squid
+  - inkling-2-mini-uncensored-squid    (base)
+
+
+--------------------------------------------------------------------------------
+1. RECOMMENDED PRESETS
+--------------------------------------------------------------------------------
+
+A) DAILY DRIVER — 128K BasinKV + WHT-INT4 Local SWA (Recommended)
+   Best speed at every context length, 20/48 expert banks permanently in VRAM,
+   ~1.06 GiB pinned host KV, virtually lossless.
+
+   Via launcher script:
+     ~/Work/models/run-squid.sh
+     (or explicitly: BASIN=1 CTX=131072 LOCAL_KV=wht_q4 N2=96 ~/Work/models/run-squid.sh)
+     (For max decode speed without desktop VRAM pressure, use N2=110.)
+
+   Direct binary command:
+     export SQUID_CPU_MOE=1 SQUID_CPU_MOE_GPU_SLOTS=1 SQUID_CPU_MOE_DOWN=kouter \
+            SQUID_CPU_MOE_L2PF=2 SQUID_CPU_MOE_KEEPALIVE=20 \
+            SQUID_MOE_UP_PERSIST=1 SQUID_MOE_DOWN_PERSIST=1 SQUID_CTRL_SPLIT=1 \
+            SQUID_DECODE_CACHE=tools/decode-cache/inkling-2-mini-routing-prior.bin \
+            SQUID_DECODE_CACHE_LAYERS=host SQUID_DECODE_CACHE_PCIE=2 \
+            SQUID_DECODE_CACHE_ADAPT=16,16,0.9,4,reset SQUID_DECODE_CACHE_TAIL=256 \
+            SQUID_DECODE_CACHE_DEMOTE=300 SQUID_DECODE_CACHE_LAZY=1 \
+            SQUID_LOCAL_KV=wht_q4 SQUID_DECODE_CACHE_N2=96
+
+     ./zig-out/bin/squid5090 serve ~/Work/models/caveling-2-mini-uncensored-squid \
+       --uncensor ~/Work/models/caveling-2-mini-uncensored-squid/uncensor.safetensors \
+       --mode nvfp4 --embed-host --mtp 7 --ctx 131072 --kv-basin \
+       --host 127.0.0.1 --port 8080
+
+   Measured (RTX 4060 8 GB, Inkling-2-Mini):
+     - VRAM: 20/48 expert banks (L6-L15) + 96-110 Bank-B slots (~156-215 MiB free)
+     - Speed: ~98 tok/s short | 91.3 tok/s @ 62K (+11.5% vs dense q4)
+     - Quality @ 62K: 128/128 bit-identical greedy tokens, 999/1000 argmax match,
+       +0.00055 NLL vs dense q4 (with LOCAL_KV=bf16: +0.00017 NLL, within noise)
+     - Cold 62K prefill: ~74 s (amortized away by PrefixCache / PrefixStore)
+
+B) LONG-SESSION / BIG-REPO MODE — 256K BasinKV + WHT-INT4 Local SWA
+   Doubles context to 256K on 8 GB VRAM while keeping 20/48 expert banks in VRAM.
+
+   Via launcher script:
+     CTX=262144 BASIN=1 LOCAL_KV=wht_q4 N2=80 ~/Work/models/run-squid.sh
+
+   Measured:
+     - VRAM: 20/48 banks + 80 Bank-B slots (~180 MiB free VRAM), 2.13 GiB host KV
+     - Needles: PASS at 64K (50%), 120K (50%), and 200K (50%, 198,292 tok)
+     - Decode: 78.2 tok/s @ 64K | 62.3 tok/s @ 120K | 64.8 tok/s @ 198K (flat!)
+
+C) STRICTLY DENSE GLOBAL KV — 128K WHT-INT4 (Zero Sparsity, Fastest Cold Prefill)
+   Use if a workload aggregates hundreds of scattered tiny facts across >64K
+   tokens simultaneously or wants the absolute lowest quantization error.
+
+   Via launcher script:
+     BASIN=0 KV=wht_q4 LOCAL_KV=wht_q4 ~/Work/models/run-squid.sh
+
+   Measured:
+     - VRAM: 18/48 banks (L6-L14) + full 128 MiB + KV-tail prefill staging
+     - Quality: 2x lower NLL drift than plain q4 (+0.00419 vs +0.00844 vs bf16)
+       at 0.00% decode overhead; local WHT-Q4 (+0.00501) beats 8-bit FP8 (+0.00676)
+     - Cold 62K prefill: ~66.4 s | decode ~82 tok/s
+
+D) ZERO-LOSS LOCAL SWA VARIANT (BasinKV + BF16 SWA)
+   If you want BasinKV's 20/48 VRAM banks & 128K/256K context with exact BF16
+   on all 40 sliding-window visits:
+     BASIN=1 LOCAL_KV=bf16 N2=64 ~/Work/models/run-squid.sh
+     (88.0 tok/s @ 62K, +0.00017 +/- 0.00027 NLL vs dense q4)
+
+
+--------------------------------------------------------------------------------
+2. BUILDING FROM SOURCE
+--------------------------------------------------------------------------------
+
+Prerequisites (Arch / Omarchy):
+  sudo pacman -S --needed cuda libpng libjpeg-turbo libwebp gcc git curl
+  mise install zig@0.17.1
+
+Build ReleaseFast for RTX 40xx (sm_89):
+  cd ~/Work/squid5090
+  mise exec zig@0.17.1 -- zig build -Doptimize=ReleaseFast -Dcuda-arch=89 -Dcuda-path=/opt/cuda
+
+Output binary:
+  ~/Work/squid5090/zig-out/bin/squid5090
+
+
+--------------------------------------------------------------------------------
+3. CLI SUBCOMMANDS & KEY FLAGS
+--------------------------------------------------------------------------------
+
+Subcommands:
+  serve <model_dir>       OpenAI-compatible API server (chat, tools, streaming, vision)
+  generate <model_dir>    One-shot generation (--prompt "..." or --tokens-file FILE)
+  bench <model_dir>       Multi-run median decode benchmark (--runs N)
+  longctx <model_dir>     Long-context sweep
+  vision-test <model_dir> Standalone image encoder check (--image photo.jpg)
+
+Key CLI flags:
+  --mode nvfp4|fp8|exact      Weight precision (use nvfp4 on 8 GB)
+  --embed-host                Pin embedding table in host RAM (saves 0.86 GiB VRAM)
+  --ctx <tokens>              Context limit (131072 daily, up to 262144 with --kv-basin)
+  --kv bf16|fp8|q4|wht_q4     Dense global KV format (wht_q4 recommended over q4)
+  --kv-basin                  Enable BasinKV bounded-VRAM sparse bulk KV (implies q4)
+  --mtp 0|7                   DSpark speculative drafter (7 with CPU+GPU, 0 GPU-only)
+  --spec-threshold 0.80       Adaptive {2,4,8} verify confidence threshold
+  --uncensor <path>           AtomicChat rank-1 uncensor .safetensors
+  --host 127.0.0.1 --port 8080
+  --api-key <key>             Optional Bearer auth (or SQUID_API_KEY)
+  --cache-dir <dir>           PrefixStore .sqkv directory
+  --no-prefix-disk            Keep PrefixStore in RAM only (disable disk persistence)
+
+Quick server sanity check:
+  curl -N http://127.0.0.1:8080/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{"model":"inkling-2-mini-uncensored","messages":[{"role":"user","content":"Say OK."}],"max_tokens":32,"stream":true}'
+
+Stop running server:
+  pkill -x squid5090
+
+
+--------------------------------------------------------------------------------
+4. ENVIRONMENT VARIABLES REFERENCE
+--------------------------------------------------------------------------------
+
+BasinKV (sparse bounded-VRAM global KV):
+  SQUID_BASIN_KV=1            Enable BasinKV (same as --kv-basin)
+  SQUID_BASIN_RESIDENT=2048   GPU hot-slab tokens per global visit (multiple of 16, max 4096)
+  SQUID_BASIN_CAP=8           Max blocks admitted per lookahead step per head (<= 8)
+  SQUID_BASIN_ALPHA=0.25      Quest INT8 min/max blending factor (critical for NoPE)
+  SQUID_BASIN_COFETCH=1       1-hop b+1 successor block co-fetch (0 disables)
+
+Orthogonal WHT-INT4 & Local SWA KV:
+  SQUID_LOCAL_KV=wht_q4       Sliding-window KV format: bf16 (default) | fp8 | q4 | wht_q4
+                              (wht_q4 frees ~147 MiB VRAM and beats fp8 in NLL; avoid plain q4)
+
+DSpark DraftRing:
+  SQUID_DSPARK_RING=16384     Static sink(64)+window ring for DSpark L1 global KV
+                              (default 16384; frees 119 MiB @ 128K, 255 MiB @ 256K;
+                               0/off/full restores full context buffer)
+  SQUID_DRAFT_VOCAB=auto      Auto-loads draft_vocab_104k.bin if present; full disables
+
+CPU + GPU Hybrid MoE & Decode Cache (FAST=1):
+  SQUID_CPU_MOE=1             Compute host-RAM experts on 8 AVX-512 CPU threads
+  SQUID_CPU_MOE_GPU_SLOTS=1   GPU streams 1 uncached expert over PCIe in parallel
+  SQUID_CPU_MOE_DOWN=kouter   Faster k-outer down projection (bit-identical)
+  SQUID_CPU_MOE_L2PF=2        Prefetch next dense weights into GPU L2 during CPU wait
+  SQUID_CPU_MOE_KEEPALIVE=20  20 GB/s RAM reader keeps AMD FCLK at 1960 MHz
+  SQUID_DECODE_CACHE=<prior>  Routing prior .bin for VRAM expert decode cache
+  SQUID_DECODE_CACHE_LAYERS=host
+  SQUID_DECODE_CACHE_PCIE=2   Use PCIe GPU slot when <= 2 of 8 experts are cached
+  SQUID_DECODE_CACHE_ADAPT=16,16,0.9,4,reset
+  SQUID_DECODE_CACHE_TAIL=256 Borrow idle global KV tail slots (dense mode only)
+  SQUID_DECODE_CACHE_DEMOTE=300  Move 300 coldest VRAM experts to CPU for 300 hot slots
+  SQUID_DECODE_CACHE_N2=96    Persistent Bank-B VRAM expert slots (use with --kv-basin)
+  SQUID_DECODE_CACHE_LAZY=1   Overlap cache refill on aux_stream while decoding starts
+
+Prefix Caching & Vision:
+  SQUID_PREFIX_STORE=1        Multi-slot RAM + NVMe prefix cache (0 disables)
+  SQUID_PREFIX_CACHE_RAM_MB=4096
+  SQUID_PREFIX_CACHE_DISK_MB=16384
+  SQUID_VISION=1              Enable base64 image_url vision input (0 disables)
+  SQUID_IMAGE_MAX_TOKENS=1600 Max tokens per image (0 extra VRAM; uses prefill buffer)
+
+
+--------------------------------------------------------------------------------
+5. QUALITY NOTES: Q4 vs WHT-Q4 vs FP8/Q8 KV
+--------------------------------------------------------------------------------
+
+- Why naive Q4 KV hurts standard LLMs: channel outliers blow up the 4-bit group
+  scale. We reproduced this on Inkling's 40 SWA layers: plain local q4 had
+  +0.0302 NLL drift (bad).
+- Why WHT-INT4 fixes it: a randomized 128-point Walsh-Hadamard transform spreads
+  outliers evenly before 4-bit quantization. Measured vs bf16 (1,024 tokens):
+    * Global q4:      +0.00844 NLL  (p99 0.712)
+    * Global wht_q4:  +0.00419 NLL  (p99 0.619) -> 2x lower error, 0.00% overhead
+    * Local fp8:      +0.00676 NLL  (p99 0.928)
+    * Local q4:       +0.03021 NLL  (avoid!)
+    * Local wht_q4:   +0.00501 NLL  (p99 0.873) -> 6x better than q4, beats fp8
+- Why BasinKV global q4 is near-lossless on Inkling-2-Mini: only 8 of 48 visits
+  are global, and they use QK-norm + pure NoPE (no RoPE outlier spikes).
+  At 62K context, BasinKV vs dense q4 is +0.00017 +/- 0.00027 NLL (within noise),
+  999/1000 argmax agreement, and passes 64K / 120K / 200K needle retrieval.
+- Only known edge case for BasinKV: prompts requiring simultaneous aggregation
+  of >128 distinct scattered 16-token blocks on a single generated token. Switch
+  to preset C (dense --kv wht_q4) if you ever hit that pattern.
+
+
+--------------------------------------------------------------------------------
+6. CODING AGENT TIPS (Hermes, OpenCode, pi, squid-lan)
+--------------------------------------------------------------------------------
+
+- Endpoint: http://127.0.0.1:8080/v1 (or http://<laptop>:8081/v1 via squid-lan)
+- Set client request timeout >= 900 s for cold 128K-256K prefills.
+- Set client contextWindow / context_length to match CTX (131072 or 262144).
+- PrefixCache protects your active session from short auxiliary agent requests
+  (titles, summaries, compaction) via the 16K-token side-request shield, and
+  PrefixStore resumes switched threads or restarted servers in ~40-60 ms.
+- Only one GPU engine fits in 8 GB VRAM; stop llama-server or any running
+  squid5090 before starting another instance (pkill -x squid5090).

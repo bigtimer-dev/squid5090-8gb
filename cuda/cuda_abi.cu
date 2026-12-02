@@ -850,7 +850,7 @@ void squid_launch_lm_head_argmax(
 void squid_launch_dspark_commit(
     const CDsparkWeights* dw_in, const float* taps,
     void* const* ctx_k, void* const* ctx_v, void* const* ctx_ks, void* const* ctx_vs,
-    const int32_t* ctx_cap, uint8_t global_kv_fmt,
+    const int32_t* ctx_cap, int32_t global_ring_sink, uint8_t global_kv_fmt,
     float* f_ring, float* scratch_mix, float* scratch_kv, int32_t B, const int32_t* d_pos, void* stream) {
     DsparkWeights dw = to_dw(*dw_in);
     void* ck[MTP_LAYERS] = {ctx_k[0], ctx_k[1], ctx_k[2]};
@@ -858,7 +858,7 @@ void squid_launch_dspark_commit(
     __half* cks[MTP_LAYERS] = {static_cast<__half*>(ctx_ks[0]), static_cast<__half*>(ctx_ks[1]), static_cast<__half*>(ctx_ks[2])};
     __half* cvs[MTP_LAYERS] = {static_cast<__half*>(ctx_vs[0]), static_cast<__half*>(ctx_vs[1]), static_cast<__half*>(ctx_vs[2])};
     int cap[MTP_LAYERS] = {ctx_cap[0], ctx_cap[1], ctx_cap[2]};
-    launch_dspark_commit(dw, taps, ck, cv, cks, cvs, cap, static_cast<KVFormat>(global_kv_fmt),
+    launch_dspark_commit(dw, taps, ck, cv, cks, cvs, cap, global_ring_sink, static_cast<KVFormat>(global_kv_fmt),
                          f_ring, scratch_mix, scratch_kv, B, d_pos, static_cast<cudaStream_t>(stream));
 }
 
@@ -866,7 +866,7 @@ void squid_launch_dspark_draft(
     const void* embed, const void* embed_norm, const CDsparkWeights* dw_in,
     const int32_t* d_anchor_token, const int32_t* d_pos, int32_t num_drafts,
     void* const* ctx_k, void* const* ctx_v, const void* const* ctx_ks, const void* const* ctx_vs,
-    const int32_t* ctx_cap, uint8_t global_kv_fmt, float* split_buf,
+    const int32_t* ctx_cap, int32_t global_ring_sink, uint8_t global_kv_fmt, float* split_buf,
     const float* f_ring, float* workspace, int32_t* out_draft_tokens, float* out_draft_conf, void* stream) {
     ModelWeights mw;
     mw.embed = const_cast<__nv_bfloat16*>(static_cast<const __nv_bfloat16*>(embed));
@@ -878,7 +878,7 @@ void squid_launch_dspark_draft(
     const __half* cvs[MTP_LAYERS] = {static_cast<const __half*>(ctx_vs[0]), static_cast<const __half*>(ctx_vs[1]), static_cast<const __half*>(ctx_vs[2])};
     int cap[MTP_LAYERS] = {ctx_cap[0], ctx_cap[1], ctx_cap[2]};
     launch_dspark_draft(mw, d_anchor_token, d_pos, num_drafts, ck, cv, cks, cvs, cap,
-                        static_cast<KVFormat>(global_kv_fmt), split_buf, f_ring, workspace,
+                        global_ring_sink, static_cast<KVFormat>(global_kv_fmt), split_buf, f_ring, workspace,
                         out_draft_tokens, out_draft_conf, static_cast<cudaStream_t>(stream));
 }
 
@@ -1142,6 +1142,80 @@ void squid_launch_prefill_moe_down_h(
         to_eb(*w2), static_cast<const __half*>(act_h),
         expert_offsets, sorted_tok, sorted_slot, sorted_w,
         out_slots, B, static_cast<cudaStream_t>(stream));
+}
+
+void squid_launch_basin_seal_quest_from_q4(
+    const void* k_q4, const void* k_scale, int32_t src_cap,
+    int32_t blk_start, int32_t n_blks, int32_t M,
+    int8_t* idx_kmin, int8_t* idx_kmax, float* idx_smin, float* idx_smax,
+    void* stream) {
+    launch_basin_seal_quest_from_q4(
+        k_q4, static_cast<const __half*>(k_scale), src_cap,
+        blk_start, n_blks, M, idx_kmin, idx_kmax, idx_smin, idx_smax,
+        static_cast<cudaStream_t>(stream));
+}
+
+void squid_launch_basin_snapshot_q(
+    const float* qrgs, float* q_snap, int32_t B, void* stream) {
+    launch_basin_snapshot_q(qrgs, q_snap, B, static_cast<cudaStream_t>(stream));
+}
+
+void squid_launch_basin_lookahead(
+    const float* q_snap,
+    const int8_t* idx_kmin, const int8_t* idx_kmax,
+    const float* idx_smin, const float* idx_smax,
+    float* scores_scratch,
+    int32_t* gpu_to_cpu, int32_t* cpu_to_gpu, int32_t* slot_lrs,
+    int32_t* admit_src, int32_t* admit_dst, int32_t* d_step_per_h,
+    const void* host_k, const void* host_v,
+    const void* host_ks, const void* host_vs,
+    void* hot_k, void* hot_v, void* hot_ks, void* hot_vs,
+    int32_t B, int32_t M, int32_t W_BLKS, int32_t C_cap, int32_t C_stride,
+    int32_t elig_end_override, const int32_t* d_pos,
+    float alpha, int32_t cofetch_flag, void* stream) {
+    launch_basin_lookahead(
+        q_snap, idx_kmin, idx_kmax, idx_smin, idx_smax, scores_scratch,
+        gpu_to_cpu, cpu_to_gpu, slot_lrs, admit_src, admit_dst, d_step_per_h,
+        host_k, host_v, static_cast<const __half*>(host_ks), static_cast<const __half*>(host_vs),
+        hot_k, hot_v, static_cast<__half*>(hot_ks), static_cast<__half*>(hot_vs),
+        B, M, W_BLKS, C_cap, C_stride, elig_end_override, d_pos,
+        alpha, cofetch_flag, static_cast<cudaStream_t>(stream));
+}
+
+void squid_launch_basin_bulk_attn(
+    const float* qrgs,
+    const void* hot_k, const void* hot_v,
+    const void* hot_ks, const void* hot_vs,
+    const int32_t* gpu_to_cpu, int32_t W_BLKS,
+    int32_t B, const int32_t* d_pos, float* split_buf, void* stream) {
+    launch_basin_bulk_attn(
+        qrgs, hot_k, hot_v, static_cast<const __half*>(hot_ks), static_cast<const __half*>(hot_vs),
+        gpu_to_cpu, W_BLKS, B, d_pos, split_buf, static_cast<cudaStream_t>(stream));
+}
+
+void squid_launch_basin_prefill_flash_attn_tiled(
+    const float* qrgs, const void* rel_proj,
+    const void* k_tile, const void* v_tile,
+    const void* ks_tile, const void* vs_tile,
+    int32_t kv_base_pos, int32_t kv_tile_len, int32_t is_first_tile, int32_t is_last_tile,
+    float* o_acc, float* m_acc, float* d_acc, void* out_gated_h,
+    int32_t B, const int32_t* d_pos, void* stream) {
+    launch_basin_prefill_flash_attn_tiled(
+        qrgs, static_cast<const __nv_bfloat16*>(rel_proj),
+        k_tile, v_tile, static_cast<const __half*>(ks_tile), static_cast<const __half*>(vs_tile),
+        kv_base_pos, kv_tile_len, is_first_tile, is_last_tile,
+        o_acc, m_acc, d_acc, static_cast<__half*>(out_gated_h),
+        B, d_pos, static_cast<cudaStream_t>(stream));
+}
+
+void squid_launch_basin_copy_q4_to_ring(
+    const void* src_k, const void* src_v, const void* src_ks, const void* src_vs,
+    void* dst_k, void* dst_v, void* dst_ks, void* dst_vs,
+    int32_t pos0, int32_t count, int32_t ring_cap, void* stream) {
+    launch_basin_copy_q4_to_ring(
+        src_k, src_v, static_cast<const __half*>(src_ks), static_cast<const __half*>(src_vs),
+        dst_k, dst_v, static_cast<__half*>(dst_ks), static_cast<__half*>(dst_vs),
+        pos0, count, ring_cap, static_cast<cudaStream_t>(stream));
 }
 
 } // extern "C"

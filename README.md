@@ -1,6 +1,8 @@
 # squid5090-8gb
 
-**A single-binary, zero-Python Zig + CUDA inference engine and OpenAI-compatible API server for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) / [`Ex0bit/Inkblot-2-mini`](https://huggingface.co/Ex0bit/Inkblot-2-mini) at 128K context on an 8 GB laptop GPU.** Forked from [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) (based on `3ee093c`), built and benchmarked on an MSI Thin A15 AI B8VF (Ryzen 9 8945HS, RTX 4060 Laptop GPU `sm_89` 8 GB VRAM, 32 GB DDR5).
+**A single-binary, zero-Python Zig + CUDA inference engine and OpenAI-compatible API server for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) / [`Ex0bit/Inkblot-2-mini`](https://huggingface.co/Ex0bit/Inkblot-2-mini) up to 256K context on an 8 GB laptop GPU.** Forked from [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) (based on `3ee093c`), built and benchmarked on an MSI Thin A15 AI B8VF (Ryzen 9 8945HS, RTX 4060 Laptop GPU `sm_89` 8 GB VRAM, 32 GB DDR5).
+
+> Quick presets & tuning reference: see **[`USAGE_AND_RECOMMENDATIONS.txt`](USAGE_AND_RECOMMENDATIONS.txt)**.
 
 ![squid5090-8gb RTX 4060 Laptop Optimization & Refinement Benchmarks](assets/benchmark-4060-8gb.png)
 
@@ -11,7 +13,7 @@ This fork and its default tuning target this exact laptop hardware (any similar 
 | Component | Spec | Why it matters for this engine |
 |---|---|---|
 | **Laptop** | MSI Thin A15 AI B8VF | Thermal/power envelope of a thin-and-light laptop |
-| **GPU** | NVIDIA GeForce RTX 4060 Laptop GPU (`sm_89`, 24 SMs, 8,188 MiB GDDR6 VRAM) | Holds 18/48 expert banks (Loop Layers 6–14), runtime KV/buffers (`1.86 GiB` at `128K q4`), and 625 decode-cache slots |
+| **GPU** | NVIDIA GeForce RTX 4060 Laptop GPU (`sm_89`, 24 SMs, 8,188 MiB GDDR6 VRAM) | Holds **20/48** expert banks (Loop Layers 6–15) + 96–110 Bank-B slots with `--kv-basin` (or **18/48** banks at dense `128K q4`/`wht_q4`) |
 | **PCIe link** | PCIe 4.0 x8 (16.0 GT/s, ~13.3 GB/s DMA) | Streams host-RAM experts during prefill staging and vision encoder runs |
 | **CPU** | AMD Ryzen 9 8945HS (8 cores / 16 threads, AVX-512 F/BW/DQ/VBMI/VNNI, FCLK 1960 MHz) | Computes the 15 host-RAM MoE layers during decode (`int16-vnni`, 8 pinned threads, ~62.7 GB/s peak DRAM read) |
 | **System RAM** | 32 GB DDR5 (~30 GiB usable) | Engine pins ~10–11 GiB at `128K` (host expert banks `8.01 GiB` + embed `0.86 GiB` + `markov_w1` `98 MiB` + demoted copies `1.28 GiB` + prefix cache `1.04 GiB`) |
@@ -19,6 +21,9 @@ This fork and its default tuning target this exact laptop hardware (any similar 
 
 ## What this fork changes
 
+- **BasinKV bounded-VRAM sparse bulk KV (`--kv-basin` / `SQUID_BASIN_KV=1`) — 20/48 expert banks in VRAM, 91.3 tok/s @ 62K, and 256K context on 8 GB VRAM.** Inspired by [`zellige-ai/basinkv`](https://github.com/zellige-ai/basinkv), [`cuda/kernels_basin.cu`](cuda/kernels_basin.cu) keeps all 8 global visits' cold Q4 KV in mapped pinned host RAM (`1.06 GiB` at 128K, `2.13 GiB` at 256K) and maintains a bounded `W=2048`-token HND Q4 hot slab + 1,536-token VRAM tail ring per global visit (`~152 MiB` GPU at 128K, `~286 MiB` at 256K), driven by Quest INT8 (`alpha=0.25`) block boxes, 1-hop `b+1` successor co-fetch, LRU eviction, async UVA gather on a dedicated `basin_stream` inside CUDA graphs, tiled exact prefill (0 extra VRAM), and full `PrefixCache`/`PrefixStore` save/restore. This moves **Loop Layer 15 into VRAM (`20/48` banks, `36/96` host bank-visits/token)** plus room for **96–110 persistent Bank-B decode-cache slots**, boosting 62K decode from `81.9` to **91.3 tok/s (+11.5%)** with **128/128 bit-identical greedy tokens**, **`+0.00017 ± 0.00027` NLL** (`999/1000` argmax match vs dense `q4` at 62K), and **PASS** on needle retrieval at **64K (50%), 120K (50%), and 200K (50%, 198,292 tok, 64.8 tok/s decode)**.
+- **Orthogonal `WHT-INT4` KV quantization (`--kv wht_q4` and `SQUID_LOCAL_KV=wht_q4`).** Applies a randomized 128-point Walsh-Hadamard transform to `Q`/`K`/`V` on prep/store and `R^T` in the merge/prefill epilogue — zero changes and **0.00% overhead** in the inner Tensor Core attention loops. Cuts global Q4 teacher-forced NLL drift in half vs `bf16` (`+0.00419` vs `+0.00844` for plain `q4`, `p99 0.619` vs `0.712`), and on the 40 sliding-window visits cuts NLL drift 6× vs plain local `q4` (`+0.00501` vs `+0.03021`), **beating 8-bit `fp8` (`+0.00676`)** while freeing **`~147 MiB` VRAM**.
+- **DSpark `DraftRing` global KV (`SQUID_DSPARK_RING=16384`, default on).** Replaces DSpark Layer 1's full-context global KV buffer with a static 64-token sink + 16,384-token rolling ring + 8-token guard (`PrefixCache`-checkpointed), freeing **118.9 MiB VRAM** at 128K (**254.9 MiB** at 256K) and cutting 62K pass latency by ~8% while unlocking the full 128 MiB prefill stage.
 - **128K context (`--ctx 131072 --kv q4`) with Loop Layer 14 back in VRAM (`18/48` banks), per-chunk KV-tail lending, and faster decode + prefill.** Pinning DSpark's `markov_w1` (98 MiB) in zero-copy host RAM, aliasing disjoint prefill & runtime scratch buffers (`~297 MiB` reclaimed, bit-identical), indexing pruned draft vocabularies (`draft_vocab_104k.bin`, 100% pure-ASCII coverage, built by [`tools/draft-vocab/build_draft_vocab.py`](tools/draft-vocab/build_draft_vocab.py)) directly into `unembed` (0 extra VRAM, ~2× faster draft head), fusing rank-1 uncensor projection into `cpu_moe_wait_add_multi`, compacting CPU MoE multi-token activation buffers (`737 KB -> 221 KB` in L2 + register-clean `M >= 5` dots), packing `p_wgemm` e2m1 decode, fixing whole-layer VRAM placement and borrow-only prefill staging, and lending KV-tail VRAM progressively **per prefill chunk** (guarding/zeroing only up to each chunk's end so chunks 0..N-1 of 64K–125K prompts borrow up to 957 MiB of idle KV tails) push `128K q4 --mtp 7` to **~70.5 tok/s** short (vs ~66 at `64K fp8`), **96.9 tok/s** at 12.6K (vs ~92.6), **81.5 tok/s** / **71.1 s** prefill at 63.6K (vs 74.8 tok/s / 81.8 s), **151.5 s** prefill at 120K (down from 164.3 s, -7.8%), **160.9 s** prefill at 125K (down from ~182 s, -11.3%), and **81.9 tok/s** / **70.1 s** prefill on 42 replayed OpenCode requests (vs 77.2 tok/s / 75.1 s; **82.7 tok/s** with `Inkblot-2-Mini`). Teacher-forced NLL of `q4` global KV matches `bf16`/`fp8` within noise (`0.7000` vs `0.6986` `bf16` and `0.6961` `fp8` over 1,024 natural-text tokens after 3.3K prompt; `1000/1000` argmax agreement at 62K), and needle retrieval passes at 64K (50%), 120K (50%), and 125K (10%).
 - **16K-token PrefixCache side-request KV shield.** Raised from upstream's 4K to **16,384 tokens** (`1,064.3 MiB` host RAM, `0.0 MiB` extra VRAM) with speculative `side_need` padding so short side requests from coding agents (Hermes, OpenCode, pi — title generation, summaries, compaction, helper calls) run without evicting the active long-context conversation's KV cache.
 - **Multi-slot RAM + disk `PrefixStore` (`src/prefix_store.zig`).** Enabled by default in `serve` mode (`0.0 MiB` extra VRAM, up to 32 LRU slots, default `4 GiB` RAM / `16 GiB` disk under `~/.cache/squid5090/prefix-cache/<fingerprint>/`). Persists shared system prompts + tool schemas on first prefill, snapshots outgoing sessions (`prefill_end`, safe when clients strip history thinking) before thread switches, large prefills (`>= 1024` new tokens), and clean `SIGTERM`/`SIGINT` shutdown, and isolates checkpoints/KV formats/adapters by content fingerprint. Switching between ~4.7K-token threads restores in **~37–52 ms** from RAM or **~60 ms** from NVMe after a server restart (vs ~6.25 s cold prefill).
@@ -98,21 +103,22 @@ This produces a single binary at `zig-out/bin/squid5090` (~30 s clean build).
 
 ### 4. Run the server
 
-**Recommended laptop command (128K context, `q4` KV, CPU+GPU experts, `--mtp 7` drafting — what runs on this laptop):**
+**Recommended daily driver (128K BasinKV + WHT-INT4 local SWA, 20/48 VRAM banks + 96 Bank-B slots, ~91 tok/s @ 62K):**
 
 ```bash
 export SQUID_CPU_MOE=1 SQUID_CPU_MOE_GPU_SLOTS=1 SQUID_CPU_MOE_DOWN=kouter SQUID_CPU_MOE_L2PF=2 \
        SQUID_CPU_MOE_KEEPALIVE=20 SQUID_MOE_UP_PERSIST=1 SQUID_MOE_DOWN_PERSIST=1 SQUID_CTRL_SPLIT=1 \
        SQUID_DECODE_CACHE=tools/decode-cache/inkling-2-mini-routing-prior.bin SQUID_DECODE_CACHE_LAYERS=host \
        SQUID_DECODE_CACHE_PCIE=2 SQUID_DECODE_CACHE_ADAPT=16,16,0.9,4,reset SQUID_DECODE_CACHE_TAIL=256 \
-       SQUID_DECODE_CACHE_DEMOTE=300 SQUID_DECODE_CACHE_LAZY=1
+       SQUID_DECODE_CACHE_DEMOTE=300 SQUID_DECODE_CACHE_LAZY=1 \
+       SQUID_LOCAL_KV=wht_q4 SQUID_DECODE_CACHE_N2=96
 
 ./zig-out/bin/squid5090 serve ~/Work/models/inkling-2-mini-uncensored-squid \
   --uncensor ~/Work/models/inkling-2-mini-uncensored-squid/uncensor.safetensors \
-  --mode nvfp4 --embed-host --mtp 7 --ctx 131072 --kv q4 --host 127.0.0.1 --port 8080
+  --mode nvfp4 --embed-host --mtp 7 --ctx 131072 --kv-basin --host 127.0.0.1 --port 8080
 ```
 
-*(Omit `--uncensor ...` for the official checkpoint. For the simpler GPU-only fallback without AVX-512 CPU MoE, drop the `export` lines and use `--mtp 0`. For the previous 64K FP8 layout, pass `--ctx 65536 --kv fp8`.)*
+*(For **256K context**, pass `--ctx 262144` with `SQUID_DECODE_CACHE_N2=80`. For **strictly dense global KV** with fastest cold prefill and 2× lower Q4 NLL drift, replace `--kv-basin` with `--kv wht_q4` and omit `SQUID_DECODE_CACHE_N2`. Omit `--uncensor ...` for the official checkpoint. For the simpler GPU-only fallback without AVX-512 CPU MoE, drop the `export` lines and use `--mtp 0`. See [`USAGE_AND_RECOMMENDATIONS.txt`](USAGE_AND_RECOMMENDATIONS.txt) for all presets.)*
 
 The load log confirms the memory split (~16–17 s load, ~10–11 GiB pinned RAM, ~96 MiB free VRAM after init):
 
@@ -280,7 +286,22 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 
 ## Results on the RTX 4060 Laptop (8 GB)
 
-### Current build: 128K context, `q4` KV, `--mtp 7`, `draft_vocab_104k.bin`
+### Latest build: BasinKV (`--kv-basin`) + Orthogonal `WHT-INT4` + `DraftRing` (up to 256K)
+
+Measured on the MSI Thin A15 AI B8VF (RTX 4060 Laptop 8 GB, `FAST=1`, `DEMOTE=300`, `LAZY=1`, `DraftRing=16384`):
+
+| Config | Context | VRAM banks | 62K Decode (`--mtp 7`) | 62K Decode (`--mtp 0`) | 62K NLL vs dense `q4` (1,000 tok) | Needle retrieval |
+|---|---|---:|---:|---:|---:|---|
+| Dense `--kv q4` | 128K | 18/48 | 81.9 tok/s (66.4 s prefill) | 35.5 tok/s | ref (`0.00150`, 999/1000) | PASS 64K, 120K, 125K |
+| **`--kv-basin` (`local=bf16`)** | 128K | **20/48** | **88.0 tok/s** (73.8 s prefill) | **42.8 tok/s (+20.7%)** | **`+0.00017 ± 0.00027`** (999/1000, 128/128 greedy) | PASS |
+| **`--kv-basin` + `SQUID_LOCAL_KV=wht_q4` + `N2=110`** | 128K | **20/48** | **91.3 tok/s (+11.5%)** (74.0 s prefill) | **43.2 tok/s (+21.9%)** | **`+0.00055 ± 0.00036`** (999/1000, 128/128 greedy) | PASS |
+| **`--kv-basin` + `SQUID_LOCAL_KV=wht_q4`** | **256K** | **20/48** | **78.2 @ 64K / 62.3 @ 120K / 64.8 @ 198K** | — | `runtime VRAM = 0.83 GiB` (522 MiB free) | **PASS 64K, 120K, 200K (50%)** |
+
+Orthogonal `WHT-INT4` teacher-forced NLL vs `bf16` (`1.75942`, 1,024 forced tokens on `readme-prompt.ids`, 0.00% decode overhead):
+- Global `--kv wht_q4`: **`+0.00419 ± 0.00491`** (`p99 0.619`) vs plain `--kv q4` `+0.00844 ± 0.00499` (`p99 0.712`) — **2× lower drift**.
+- Local `SQUID_LOCAL_KV=wht_q4`: **`+0.00501 ± 0.00808`** (`p99 0.873`, `-147 MiB` VRAM) — **6× lower drift** than plain local `q4` (`+0.03021`) and **beats 8-bit local `fp8`** (`+0.00676`, `p99 0.928`).
+
+### Dense 128K build: `q4` KV, `--mtp 7`, `draft_vocab_104k.bin`
 
 Measured on the MSI Thin A15 AI B8VF (Ryzen 9 8945HS + RTX 4060 Laptop 8 GB, CPU + GPU experts, `DEMOTE=300`, `LAZY=1`, per-chunk KV-tail lending), compared against the earlier `64K fp8` (`38d93f1`) build:
 
@@ -365,7 +386,13 @@ Only `--mode nvfp4` has been tested with the offload.
 | `SQUID_PREFILL_STAGE_MB` | `128` | VRAM for the dedicated slots that prefill copies host-RAM experts into, a group at a time (auto-shrinks when free VRAM is tight — e.g. `48 MiB` at `128K q4` — and still works in borrow-only mode with `SQUID_PREFILL_STAGE_LEND=1`; bit-identical); `0` = read host RAM directly |
 | `SQUID_PREFILL_STAGE_MIN_B` | `0` | Smallest prefill chunk that uses the stage |
 | `SQUID_PREFILL_STAGE_LEND` | `1` | While a prompt is read, the stage also borrows the decode cache's usable KV-tail slots (`SQUID_DECODE_CACHE_TAIL`) per prefill chunk, which the decode cache refills before the reply (bit-identical); `0` = off |
-| `SQUID_LOCAL_KV` | `bf16` | `fp8` = K/V of the 40 sliding-window visits as fp8 E4M3 with a per-(token, head) scale: generation +1.9% at 12.6K and +1.5% at 32K. **Lossy**: teacher-forced NLL vs the GPU-only path −0.0048 ± 0.0043 and +0.0067 ± 0.0026 nats (default −0.0039 and +0.0018), top token 995/1024 and 251/256, so it is off by default |
+| `SQUID_LOCAL_KV` | `bf16` | Sliding-window KV format for the 40 SWA visits: `bf16` \| `fp8` \| `q4` \| `wht_q4`. **`wht_q4` (recommended)** frees `~147 MiB` VRAM and beats `fp8` in teacher-forced NLL (`+0.00501` vs `+0.00676` vs `bf16`); avoid unrotated `q4` (`+0.03021`) |
+| `SQUID_BASIN_KV` | `0` | `1` = enable BasinKV bounded-VRAM sparse bulk KV (same as `--kv-basin`; keeps cold global Q4 KV in mapped pinned host RAM, moving 20/48 expert banks into VRAM and unlocking 256K context on 8 GB) |
+| `SQUID_BASIN_RESIDENT` | `2048` | BasinKV GPU hot-slab resident tokens per global visit (multiple of 16, up to 4096) |
+| `SQUID_BASIN_CAP` | `8` | Max blocks admitted per Quest lookahead step per KV head (`<= 8`) |
+| `SQUID_BASIN_ALPHA` | `0.25` | Quest INT8 min/max box blending factor (tuned for Inkling's pure NoPE global layers) |
+| `SQUID_BASIN_COFETCH` | `1` | `1` = 1-hop `b+1` successor block co-fetch on admission (`0` disables) |
+| `SQUID_DSPARK_RING` | `16384` | Static sink (64) + rolling window size for DSpark Layer 1 global KV (`DraftRing`; frees `118.9 MiB` at 128K and `254.9 MiB` at 256K; `0`/`off`/`full` restores full buffer) |
 | `SQUID_VISION` | `1` | `0` = no image input (requests with images get an error) |
 | `SQUID_IMAGE_MAX_TOKENS` | `1600` | Prompt tokens per image; larger images are downscaled |
 | `SQUID_PREFIX_STORE` | `1` | `0` = disable the multi-slot RAM/disk `PrefixStore` (keeps single-session `PrefixCache`) |
@@ -414,8 +441,9 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 |---|---|---|
 | `--mode` | `nvfp4` (`serve`) | Weight precision: `nvfp4` (tested with 8 GB offload) \| `fp8` \| `exact` |
 | `--embed-host` | off | Keep embedding table in pinned host RAM (saves `0.86 GiB` VRAM) |
-| `--kv` | `auto` | Global KV cache format: `bf16` \| `fp8` \| `q4` (recommended for 128K on 8 GB) |
-| `--ctx` | `65536` (`serve`) | Context window size (`131072` with `--kv q4` on 8 GB) |
+| `--kv` | `auto` | Global KV cache format: `bf16` \| `fp8` \| `q4` \| `wht_q4` (use `wht_q4` for dense 128K) |
+| `--kv-basin` | off | Enable BasinKV bounded-VRAM sparse bulk KV (20/48 VRAM banks, up to 256K on 8 GB) |
+| `--ctx` | `65536` (`serve`) | Context window size (`131072` daily, up to `262144` with `--kv-basin` on 8 GB) |
 | `--mtp` | `7` (`serve`) | Built-in DSpark drafter (`0` = off, `7` = adaptive `{2,4,8}` CUDA Graph switch) |
 | `--spec-threshold` | `0.80` | Markov confidence threshold for `{2,4,8}` verify width (`0.0` = fixed `B=8`) |
 | `--no-prompt-lookup` | off | Disable hybrid O(1) prompt-lookup drafter (enabled by default) |
@@ -430,6 +458,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ## Documentation & Attribution
 
 - **Upstream:** Forked from [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) (`3ee093c`).
+- **[`USAGE_AND_RECOMMENDATIONS.txt`](USAGE_AND_RECOMMENDATIONS.txt)** — Recommended presets, env var reference, and Q4/WHT-Q4/FP8 quality notes for 8 GB laptops.
 - **[`LITE.md`](LITE.md)** — Upstream plain-English guide to the base engine's optimizations and abliteration.
 - **[`LEARNINGS.md`](LEARNINGS.md)** — Upstream technical reference and roofline audit.
-- **[`NOTICE`](NOTICE)** — Open-source attributions (`satellitedown/inkling-2-mini-abliterated-ingine`, `AtomicBot-ai/atomic-engine`, `sybil-solutions/inference-optimisation-skill`, `thinkingmachines/Inkling-2-Mini`).
+- **[`NOTICE`](NOTICE)** — Open-source attributions (`satellitedown/inkling-2-mini-abliterated-ingine`, `AtomicBot-ai/atomic-engine`, `sybil-solutions/inference-optimisation-skill`, `zellige-ai/basinkv`, `thinkingmachines/Inkling-2-Mini`).

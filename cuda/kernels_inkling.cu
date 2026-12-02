@@ -596,6 +596,7 @@ __global__ void attn_prep_store_kernel(
     }
 
     constexpr int QRGS_STRIDE = Q_DIM + R_DIM + Q_DIM + NUM_HEADS;
+    __shared__ float wht_sm[KV_FMT == 3 ? HEAD_DIM : 1];
 
     if (kind_id < 24) {
         int h = kind_id;
@@ -608,7 +609,9 @@ __global__ void attn_prep_store_kernel(
         __shared__ float factor;
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f) * tau;
         __syncthreads();
-        qp[tid] = val * factor;
+        float qv = val * factor;
+        if constexpr (KV_FMT == 3) qv = wht128_fwd(qv, tid, wht_sm);
+        qp[tid] = qv;
     } else if (kind_id < 48) {
         if (tid >= D_REL) return;
         int h = kind_id - 24;
@@ -630,7 +633,7 @@ __global__ void attn_prep_store_kernel(
         __shared__ float factor;
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f);
         __syncthreads();
-        store_kv_head_128<KV_FMT>(val * factor, pos % kv_cap, h, tid, k_cache, k_scale, sm);
+        store_kv_head_128<KV_FMT>(val * factor, pos % kv_cap, h, tid, k_cache, k_scale, sm, wht_sm);
     } else {
         int h = kind_id - 56;
         const float* vp = cv + (size_t)b * KV_DIM + h * HEAD_DIM;
@@ -642,7 +645,7 @@ __global__ void attn_prep_store_kernel(
         __shared__ float inv_rms;
         if (tid == 0) inv_rms = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / float(HEAD_DIM) + RMS_EPS);
         __syncthreads();
-        store_kv_head_128<KV_FMT>(val * inv_rms, pos % kv_cap, h, tid, v_cache, v_scale, sm);
+        store_kv_head_128<KV_FMT>(val * inv_rms, pos % kv_cap, h, tid, v_cache, v_scale, sm, wht_sm);
     }
 }
 
@@ -705,11 +708,13 @@ local_tail_attn_tc_kernel(
 
     int kvh = blockIdx.x;
     int lsplit = blockIdx.y; // 0..16
-    int split_slot = (window == 0) ? (KV_SPLIT_K + lsplit) : lsplit;
+    int split_slot = (window <= 0) ? (KV_SPLIT_K + lsplit) : lsplit;
     int tid = threadIdx.x;
 
     int pos0 = *d_pos;
-    int win_start = (window > 0) ? max(0, pos0 + 1 - window) : max(0, pos0 - REL_EXTENT + 1);
+    int win_start = (window > 0)
+        ? max(0, pos0 + 1 - window)
+        : (window < 0 ? max(0, (pos0 - REL_EXTENT + 1) & ~15) : max(0, pos0 - REL_EXTENT + 1));
     int win_end = pos0 + B_CONST;
     int t0 = win_start + lsplit * 64;
     int tile_len = min(64, max(0, win_end - t0));
@@ -1035,6 +1040,7 @@ local_tail_attn_tc_kernel(
 }
 
 // Fast 128-thread Merge + Attention Sink + Gated Output kernel for BOTH local & global visits!
+template <bool WHT_INV = false>
 __global__ void __launch_bounds__(128)
 attn_merge_sink_gate_kernel(
     const float* __restrict__ qrgs,
@@ -1064,7 +1070,7 @@ attn_merge_sink_gate_kernel(
         s_begin = 0;
         s_end = KV_LOCAL_SPLITS;
     } else {
-        int tail_start = (*d_pos) - REL_EXTENT + 1;
+        int tail_start = (window < 0) ? (((*d_pos) - REL_EXTENT + 1) & ~15) : ((*d_pos) - REL_EXTENT + 1);
         s_begin = (tail_start > 0) ? 0 : KV_SPLIT_K;
         s_end = KV_TOTAL_SPLITS;
     }
@@ -1085,7 +1091,12 @@ attn_merge_sink_gate_kernel(
         }
     }
 
-    float val = (g_o / g_d) * fast_sigmoid(gate_p[tid]);
+    float out_v = g_o / g_d;
+    if constexpr (WHT_INV) {
+        __shared__ float wht_sm[HEAD_DIM];
+        out_v = wht128_inv(out_v, tid, wht_sm);
+    }
+    float val = out_v * fast_sigmoid(gate_p[tid]);
     size_t oidx = (size_t)b * Q_DIM + h * HEAD_DIM + tid;
     if (out_gated) out_gated[oidx] = val;
     if (out_gated_h) out_gated_h[oidx] = __float2half(val);
@@ -2167,6 +2178,7 @@ mega_global_sconv_prep_store_kernel(
     __shared__ float sm[4];
     __shared__ float s_dt[4];
     __shared__ float factor;
+    __shared__ float wht_sm[KV_FMT == 3 ? HEAD_DIM : 1];
 
     if (kind_id < 24) {
         int h = kind_id;
@@ -2177,7 +2189,9 @@ mega_global_sconv_prep_store_kernel(
         __syncthreads();
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f) * tau;
         __syncthreads();
-        qp[tid] = val * factor;
+        float qv = val * factor;
+        if constexpr (KV_FMT == 3) qv = wht128_fwd(qv, tid, wht_sm);
+        qp[tid] = qv;
     } else if (kind_id < 48) {
         if (tid >= D_REL) return;
         int h = kind_id - 24;
@@ -2227,7 +2241,7 @@ mega_global_sconv_prep_store_kernel(
         __syncthreads();
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f);
         __syncthreads();
-        store_kv_head_128<KV_FMT>(val * factor, p % kv_cap, h, tid, k_cache, k_scale, sm);
+        store_kv_head_128<KV_FMT>(val * factor, p % kv_cap, h, tid, k_cache, k_scale, sm, wht_sm);
     } else {
         int h = kind_id - 56;
         const uint4* wr = reinterpret_cast<const uint4*>(v_sconv_proj + (size_t)(h * 4 + warp) * HIDDEN);
@@ -2267,14 +2281,14 @@ mega_global_sconv_prep_store_kernel(
         __syncthreads();
         if (tid == 0) factor = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / float(HEAD_DIM) + RMS_EPS);
         __syncthreads();
-        store_kv_head_128<KV_FMT>(val * factor, p % kv_cap, h, tid, v_cache, v_scale, sm);
+        store_kv_head_128<KV_FMT>(val * factor, p % kv_cap, h, tid, v_cache, v_scale, sm, wht_sm);
     }
 }
 
 // MEGA-FUSION 2 (v2): PARALLEL across B tokens! Grid = dim3(64, B), Block = 128!
 // Safe on 16-slot ring because b=0..B-1 ONLY reads prior slots pos0-3..pos0-1 from ring and reads
 // intra-batch history from read-only k_proj/v_proj, while writing distinct slots (pos0+b)&15!
-template <int KV_FMT>  // 0 = bf16, 1 = fp8 (store_kv_head_128)
+template <int KV_FMT>  // 0 = bf16, 1 = fp8, 2 = q4, 3 = wht_q4 (store_kv_head_128)
 __global__ void __launch_bounds__(128)
 mega_local_sconv_prep_store_kernel(
     float* __restrict__ qrgs,
@@ -2301,6 +2315,7 @@ mega_local_sconv_prep_store_kernel(
     constexpr int QRGS_STRIDE = Q_DIM + R_DIM + Q_DIM + NUM_HEADS;
     __shared__ float sm[4];
     __shared__ float factor;
+    __shared__ float wht_sm[KV_FMT == 3 ? HEAD_DIM : 1];
 
     if (kind_id < 24) {
         int h = kind_id;
@@ -2311,7 +2326,9 @@ mega_local_sconv_prep_store_kernel(
         __syncthreads();
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f);
         __syncthreads();
-        qp[tid] = val * factor;
+        float qv = val * factor;
+        if constexpr (KV_FMT == 3) qv = wht128_fwd(qv, tid, wht_sm);
+        qp[tid] = qv;
     } else if (kind_id < 48) {
         if (tid >= D_REL) return;
         int h = kind_id - 24;
@@ -2338,7 +2355,7 @@ mega_local_sconv_prep_store_kernel(
         __syncthreads();
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f);
         __syncthreads();
-        store_kv_head_128<KV_FMT>(val * factor, p % kv_cap, h, tid, k_cache, k_scale, sm);
+        store_kv_head_128<KV_FMT>(val * factor, p % kv_cap, h, tid, k_cache, k_scale, sm, wht_sm);
     } else {
         int h = kind_id - 56;
         int c = h * HEAD_DIM + tid;
@@ -2356,7 +2373,7 @@ mega_local_sconv_prep_store_kernel(
         __syncthreads();
         if (tid == 0) factor = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / float(HEAD_DIM) + RMS_EPS);
         __syncthreads();
-        store_kv_head_128<KV_FMT>(val * factor, p % kv_cap, h, tid, v_cache, v_scale, sm);
+        store_kv_head_128<KV_FMT>(val * factor, p % kv_cap, h, tid, v_cache, v_scale, sm, wht_sm);
     }
 }
 
@@ -3207,13 +3224,19 @@ void launch_attn_prep_store(
     if (kv_fmt == KVFormat::FP8) {
         attn_prep_store_kernel<1><<<dim3(B, 64), 128, 0, stream>>>(
             qrgs, ck, cv, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, is_global, d_pos);
+    } else if (kv_fmt == KVFormat::Q4) {
+        attn_prep_store_kernel<2><<<dim3(B, 64), 128, 0, stream>>>(
+            qrgs, ck, cv, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, is_global, d_pos);
+    } else if (kv_fmt == KVFormat::WHT_Q4) {
+        attn_prep_store_kernel<3><<<dim3(B, 64), 128, 0, stream>>>(
+            qrgs, ck, cv, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, is_global, d_pos);
     } else {
         attn_prep_store_kernel<0><<<dim3(B, 64), 128, 0, stream>>>(
             qrgs, ck, cv, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, is_global, d_pos);
     }
 }
 
-template <int KV_FMT, int B_CONST>
+template <int KV_FMT, int B_CONST, bool WHT_INV = false>
 static void dispatch_tc_attn_b(
     const float* qrgs, const __nv_bfloat16* rel_proj,
     const void* k_cache, const void* v_cache,
@@ -3228,11 +3251,11 @@ static void dispatch_tc_attn_b(
     }
     local_tail_attn_tc_kernel<KV_FMT, B_CONST><<<dim3(NUM_KV_HEADS, KV_LOCAL_SPLITS), LOCAL_THREADS, 0, stream>>>(
         qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, kv_cap, window, d_pos, split_buf);
-    launch_pdl(attn_merge_sink_gate_kernel, dim3(NUM_HEADS, B_CONST), HEAD_DIM, stream,
+    launch_pdl(attn_merge_sink_gate_kernel<WHT_INV>, dim3(NUM_HEADS, B_CONST), HEAD_DIM, stream,
         qrgs, split_buf, out_gated, out_gated_h, window, d_pos);
 }
 
-template <int KV_FMT>
+template <int KV_FMT, bool WHT_INV = false>
 static void dispatch_relative_attention_fmt(
     const float* qrgs, const __nv_bfloat16* rel_proj,
     const void* k_cache, const void* v_cache,
@@ -3241,14 +3264,14 @@ static void dispatch_relative_attention_fmt(
     int kv_cap, int window, int B, const int32_t* d_pos, cudaStream_t stream) {
     if (split_buf != nullptr) {
         switch (B) {
-            case 1: dispatch_tc_attn_b<KV_FMT, 1>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 2: dispatch_tc_attn_b<KV_FMT, 2>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 3: dispatch_tc_attn_b<KV_FMT, 3>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 4: dispatch_tc_attn_b<KV_FMT, 4>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 5: dispatch_tc_attn_b<KV_FMT, 5>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 6: dispatch_tc_attn_b<KV_FMT, 6>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 7: dispatch_tc_attn_b<KV_FMT, 7>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 8: dispatch_tc_attn_b<KV_FMT, 8>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
+            case 1: dispatch_tc_attn_b<KV_FMT, 1, WHT_INV>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
+            case 2: dispatch_tc_attn_b<KV_FMT, 2, WHT_INV>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
+            case 3: dispatch_tc_attn_b<KV_FMT, 3, WHT_INV>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
+            case 4: dispatch_tc_attn_b<KV_FMT, 4, WHT_INV>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
+            case 5: dispatch_tc_attn_b<KV_FMT, 5, WHT_INV>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
+            case 6: dispatch_tc_attn_b<KV_FMT, 6, WHT_INV>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
+            case 7: dispatch_tc_attn_b<KV_FMT, 7, WHT_INV>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
+            case 8: dispatch_tc_attn_b<KV_FMT, 8, WHT_INV>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
         }
         return;
     }
@@ -3263,11 +3286,13 @@ void launch_relative_attention_gated(
     KVFormat kv_fmt, float* split_buf, float* out_gated, __half* out_gated_h,
     int kv_cap, int window, int B, const int32_t* d_pos, cudaStream_t stream) {
     if (kv_fmt == KVFormat::FP8) {
-        dispatch_relative_attention_fmt<1>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, stream);
+        dispatch_relative_attention_fmt<1, false>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, stream);
     } else if (kv_fmt == KVFormat::Q4) {
-        dispatch_relative_attention_fmt<2>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, stream);
+        dispatch_relative_attention_fmt<2, false>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, stream);
+    } else if (kv_fmt == KVFormat::WHT_Q4) {
+        dispatch_relative_attention_fmt<2, true>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, stream);
     } else {
-        dispatch_relative_attention_fmt<0>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, stream);
+        dispatch_relative_attention_fmt<0, false>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, stream);
     }
 }
 
@@ -3442,6 +3467,10 @@ void launch_mega_global_sconv_prep_store(
         launch_pdl(mega_global_sconv_prep_store_kernel<2>, dim3(64, B), 128, stream,
             qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
             k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos);
+    } else if (kv_fmt == KVFormat::WHT_Q4) {
+        launch_pdl(mega_global_sconv_prep_store_kernel<3>, dim3(64, B), 128, stream,
+            qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
+            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos);
     } else {
         launch_pdl(mega_global_sconv_prep_store_kernel<0>, dim3(64, B), 128, stream,
             qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
@@ -3476,6 +3505,14 @@ void launch_mega_local_sconv_prep_store(
     int kv_cap, int B, const int32_t* d_pos, cudaStream_t stream) {
     if (kv_fmt == KVFormat::FP8) {
         launch_pdl(mega_local_sconv_prep_store_kernel<1>, dim3(64, B), 128, stream,
+            qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, k_ring, v_ring,
+            q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos);
+    } else if (kv_fmt == KVFormat::Q4) {
+        launch_pdl(mega_local_sconv_prep_store_kernel<2>, dim3(64, B), 128, stream,
+            qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, k_ring, v_ring,
+            q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos);
+    } else if (kv_fmt == KVFormat::WHT_Q4) {
+        launch_pdl(mega_local_sconv_prep_store_kernel<3>, dim3(64, B), 128, stream,
             qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, k_ring, v_ring,
             q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos);
     } else {

@@ -986,6 +986,7 @@ p_global_attn_prep_store_kernel(
     constexpr int QRGS_STRIDE = Q_DIM + R_DIM + Q_DIM + NUM_HEADS;
     __shared__ float sm[4];
     __shared__ float factor;
+    __shared__ float wht_sm[KV_FMT == 3 ? HEAD_DIM : 1];
 
     if (kind_id < 24) {
         int h = kind_id;
@@ -996,7 +997,9 @@ p_global_attn_prep_store_kernel(
         __syncthreads();
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f) * tau;
         __syncthreads();
-        qp[tid] = val * factor;
+        float qv = val * factor;
+        if constexpr (KV_FMT == 3) qv = wht128_fwd(qv, tid, wht_sm);
+        qp[tid] = qv;
     } else if (kind_id < 48) {
         if (tid >= D_REL) return;
         int h = kind_id - 24;
@@ -1015,7 +1018,8 @@ p_global_attn_prep_store_kernel(
         __syncthreads();
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f);
         __syncthreads();
-        store_kv_head_128<KV_FMT>(val * factor, p % kv_cap, h, tid, k_cache, k_scale, sm);
+        int dst_slot = (kv_cap < 0) ? b : (p % kv_cap);
+        store_kv_head_128<KV_FMT>(val * factor, dst_slot, h, tid, k_cache, k_scale, sm, wht_sm);
     } else {
         int h = kind_id - 56;
         int c = h * HEAD_DIM + tid;
@@ -1025,7 +1029,8 @@ p_global_attn_prep_store_kernel(
         __syncthreads();
         if (tid == 0) factor = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / float(HEAD_DIM) + RMS_EPS);
         __syncthreads();
-        store_kv_head_128<KV_FMT>(val * factor, p % kv_cap, h, tid, v_cache, v_scale, sm);
+        int dst_slot = (kv_cap < 0) ? b : (p % kv_cap);
+        store_kv_head_128<KV_FMT>(val * factor, dst_slot, h, tid, v_cache, v_scale, sm, wht_sm);
     }
 }
 
@@ -1034,7 +1039,7 @@ p_global_attn_prep_store_kernel(
 // Every KV tile (32 tokens) is loaded ONCE into SMEM and shared across 48 (local) or 96 (global) queries!
 // Bulk global tiles (dist >= 1024) skip rel-bias + causal masking completely (pure TC FlashAttention!).
 // Zero SMEM output reduction: each warp owns 16 queries end-to-end and writes directly to out_gated_h!
-template <int KV_FMT, int Q_TOK>
+template <int KV_FMT, int Q_TOK, bool WHT_INV = false>
 __global__ void __launch_bounds__((Q_TOK * GQA_RATIO / 16) * 32)
 p_flash_attn_prefill_tc_kernel(
     const float* __restrict__ qrgs,
@@ -1304,27 +1309,66 @@ p_flash_attn_prefill_tc_kernel(
         __syncthreads();
     }
 
-    // 3. Direct gated FP16 writeback (zero SMEM reduction!)
-    if (q0 < q_cnt) {
-        float inv_d0 = 1.0f / d0;
-        __half* dst0 = out_gated_h + (size_t)b0 * Q_DIM + h0 * HEAD_DIM;
+    // 3. Direct gated FP16 writeback (zero SMEM reduction; optional zero-SMEM 4-thread inverse RWHT!)
+    if constexpr (WHT_INV) {
+        float v0[32];
+        float inv_d0 = (q0 < q_cnt) ? (1.0f / d0) : 0.0f;
         #pragma unroll
         for (int nt = 0; nt < 16; ++nt) {
-            int col0 = nt * 8 + c0;
-            int col1 = nt * 8 + c1;
-            dst0[col0] = __float2half((o[nt][0] * inv_d0) * fast_sigmoid(gp0[col0]));
-            dst0[col1] = __float2half((o[nt][1] * inv_d0) * fast_sigmoid(gp0[col1]));
+            v0[2 * nt]     = o[nt][0] * inv_d0;
+            v0[2 * nt + 1] = o[nt][1] * inv_d0;
         }
-    }
-    if (q1 < q_cnt) {
-        float inv_d1 = 1.0f / d1;
-        __half* dst1 = out_gated_h + (size_t)b1 * Q_DIM + h1 * HEAD_DIM;
+        wht128_inv_4t(v0, tid4);
+        if (q0 < q_cnt) {
+            __half* dst0 = out_gated_h + (size_t)b0 * Q_DIM + h0 * HEAD_DIM;
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                int col0 = nt * 8 + c0;
+                int col1 = nt * 8 + c1;
+                dst0[col0] = __float2half(v0[2 * nt]     * fast_sigmoid(gp0[col0]));
+                dst0[col1] = __float2half(v0[2 * nt + 1] * fast_sigmoid(gp0[col1]));
+            }
+        }
+        float v1[32];
+        float inv_d1 = (q1 < q_cnt) ? (1.0f / d1) : 0.0f;
         #pragma unroll
         for (int nt = 0; nt < 16; ++nt) {
-            int col0 = nt * 8 + c0;
-            int col1 = nt * 8 + c1;
-            dst1[col0] = __float2half((o[nt][2] * inv_d1) * fast_sigmoid(gp1[col0]));
-            dst1[col1] = __float2half((o[nt][3] * inv_d1) * fast_sigmoid(gp1[col1]));
+            v1[2 * nt]     = o[nt][2] * inv_d1;
+            v1[2 * nt + 1] = o[nt][3] * inv_d1;
+        }
+        wht128_inv_4t(v1, tid4);
+        if (q1 < q_cnt) {
+            __half* dst1 = out_gated_h + (size_t)b1 * Q_DIM + h1 * HEAD_DIM;
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                int col0 = nt * 8 + c0;
+                int col1 = nt * 8 + c1;
+                dst1[col0] = __float2half(v1[2 * nt]     * fast_sigmoid(gp1[col0]));
+                dst1[col1] = __float2half(v1[2 * nt + 1] * fast_sigmoid(gp1[col1]));
+            }
+        }
+    } else {
+        if (q0 < q_cnt) {
+            float inv_d0 = 1.0f / d0;
+            __half* dst0 = out_gated_h + (size_t)b0 * Q_DIM + h0 * HEAD_DIM;
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                int col0 = nt * 8 + c0;
+                int col1 = nt * 8 + c1;
+                dst0[col0] = __float2half((o[nt][0] * inv_d0) * fast_sigmoid(gp0[col0]));
+                dst0[col1] = __float2half((o[nt][1] * inv_d0) * fast_sigmoid(gp0[col1]));
+            }
+        }
+        if (q1 < q_cnt) {
+            float inv_d1 = 1.0f / d1;
+            __half* dst1 = out_gated_h + (size_t)b1 * Q_DIM + h1 * HEAD_DIM;
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                int col0 = nt * 8 + c0;
+                int col1 = nt * 8 + c1;
+                dst1[col0] = __float2half((o[nt][2] * inv_d1) * fast_sigmoid(gp1[col0]));
+                dst1[col1] = __float2half((o[nt][3] * inv_d1) * fast_sigmoid(gp1[col1]));
+            }
         }
     }
 }
@@ -1472,6 +1516,9 @@ void launch_prefill_global_sconv_prep_store(
     } else if (kv_fmt == KVFormat::Q4) {
         p_global_attn_prep_store_kernel<2><<<grid, 128, 0, stream>>>(
             qrgs, k_proj, v_proj, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos);
+    } else if (kv_fmt == KVFormat::WHT_Q4) {
+        p_global_attn_prep_store_kernel<3><<<grid, 128, 0, stream>>>(
+            qrgs, k_proj, v_proj, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos);
     } else {
         p_global_attn_prep_store_kernel<0><<<grid, 128, 0, stream>>>(
             qrgs, k_proj, v_proj, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos);
@@ -1485,26 +1532,35 @@ void launch_prefill_flash_attn_tc(
     KVFormat kv_fmt, __half* out_gated_h,
     int kv_cap, int window, int B, const int32_t* d_pos, cudaStream_t stream) {
     if (window > 0) {
-        // Local SWA (BF16): Q_TOK=16 (48 queries/CTA, 3 warps=96 threads -> 128 CTAs for B=256 = 1 wave!)
+        // Local SWA (BF16/FP8/Q4/WHT_Q4): Q_TOK=16 (48 queries/CTA, 3 warps=96 threads -> 128 CTAs for B=256 = 1 wave!)
         dim3 grid(NUM_KV_HEADS, (B + 15) / 16);
-        if (kv_fmt == KVFormat::FP8) {  // SQUID_LOCAL_KV=fp8
-            p_flash_attn_prefill_tc_kernel<1, 16><<<grid, 96, 0, stream>>>(
+        if (kv_fmt == KVFormat::FP8) {
+            p_flash_attn_prefill_tc_kernel<1, 16, false><<<grid, 96, 0, stream>>>(
+                qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, out_gated_h, kv_cap, window, B, d_pos);
+        } else if (kv_fmt == KVFormat::Q4) {
+            p_flash_attn_prefill_tc_kernel<2, 16, false><<<grid, 96, 0, stream>>>(
+                qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, out_gated_h, kv_cap, window, B, d_pos);
+        } else if (kv_fmt == KVFormat::WHT_Q4) {
+            p_flash_attn_prefill_tc_kernel<2, 16, true><<<grid, 96, 0, stream>>>(
                 qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, out_gated_h, kv_cap, window, B, d_pos);
         } else {
-            p_flash_attn_prefill_tc_kernel<0, 16><<<grid, 96, 0, stream>>>(
+            p_flash_attn_prefill_tc_kernel<0, 16, false><<<grid, 96, 0, stream>>>(
                 qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, out_gated_h, kv_cap, window, B, d_pos);
         }
     } else {
-        // Global (BF16/FP8/Q4): Q_TOK=32 (96 queries/CTA, 6 warps=192 threads -> 128 CTAs for B=512 = 1 wave!)
+        // Global (BF16/FP8/Q4/WHT_Q4): Q_TOK=32 (96 queries/CTA, 6 warps=192 threads -> 128 CTAs for B=512 = 1 wave!)
         dim3 grid(NUM_KV_HEADS, (B + 31) / 32);
         if (kv_fmt == KVFormat::FP8) {
-            p_flash_attn_prefill_tc_kernel<1, 32><<<grid, 192, 0, stream>>>(
+            p_flash_attn_prefill_tc_kernel<1, 32, false><<<grid, 192, 0, stream>>>(
                 qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, out_gated_h, kv_cap, 0, B, d_pos);
         } else if (kv_fmt == KVFormat::Q4) {
-            p_flash_attn_prefill_tc_kernel<2, 32><<<grid, 192, 0, stream>>>(
+            p_flash_attn_prefill_tc_kernel<2, 32, false><<<grid, 192, 0, stream>>>(
+                qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, out_gated_h, kv_cap, 0, B, d_pos);
+        } else if (kv_fmt == KVFormat::WHT_Q4) {
+            p_flash_attn_prefill_tc_kernel<2, 32, true><<<grid, 192, 0, stream>>>(
                 qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, out_gated_h, kv_cap, 0, B, d_pos);
         } else {
-            p_flash_attn_prefill_tc_kernel<0, 32><<<grid, 192, 0, stream>>>(
+            p_flash_attn_prefill_tc_kernel<0, 32, false><<<grid, 192, 0, stream>>>(
                 qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, out_gated_h, kv_cap, 0, B, d_pos);
         }
     }

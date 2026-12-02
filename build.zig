@@ -56,6 +56,7 @@ pub fn build(b: *std.Build) void {
         .{ .src = "cuda/cuda_abi.cu", .obj = "cuda_abi.o" },
         .{ .src = "cuda/kernels_cpumoe.cu", .obj = "kernels_cpumoe.o" },
         .{ .src = "cuda/kernels_vision.cu", .obj = "kernels_vision.o" },
+        .{ .src = "cuda/kernels_basin.cu", .obj = "kernels_basin.o" },
     };
 
     for (cuda_sources) |cu| {

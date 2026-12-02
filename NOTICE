@@ -37,3 +37,13 @@ following Apache-2.0 licensed open-source projects:
 
 4. Inkling-2-Mini model architecture & tokenizer specification (Apache License 2.0)
    Thinking Machines / Inkling-2-Mini.
+
+5. zellige-ai/basinkv (Apache License 2.0)
+   https://github.com/zellige-ai/basinkv
+   - Inspiration and algorithmic design for bounded-VRAM sparse bulk KV
+     (`--kv-basin` / `SQUID_BASIN_KV=1`: Quest INT8 `alpha=0.25` block boxes,
+     1-hop `b+1` successor co-fetch, LRU eviction, async UVA gather into HND
+     Q4 GPU hot slabs, and tiled exact prefill in `cuda/kernels_basin.cu`),
+     orthogonal zero-inner-loop WHT-INT4 KV quantization (`--kv wht_q4` and
+     `SQUID_LOCAL_KV=wht_q4`), and static sink + local ring KV (`DraftRing`)
+     for DSpark Layer 1.
