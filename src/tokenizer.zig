@@ -146,7 +146,9 @@ pub const Tokenizer = struct {
 
         const start_ns: u64 = tiger.clock_monotonic_ns();
         var path_buffer: [1024]u8 = undefined;
-        const path_z = tiger.format_path_z(&path_buffer, model_directory, "/tokenizer.json");
+        const suffix = "/tokenizer.json";
+        if (model_directory.len + suffix.len + 1 >= path_buffer.len) return false;
+        const path_z = tiger.format_path_z(&path_buffer, model_directory, suffix);
 
         const fd: i32 = tiger.open(path_z, tiger.O_RDONLY);
         if (fd < 0) {
@@ -165,6 +167,8 @@ pub const Tokenizer = struct {
         const data: []const u8 = @as([*]const u8, @ptrCast(mapped_raw))[0..file_bytes];
 
         // One-time static allocations at startup (zero dynamic allocations afterward!)
+        var load_ok: bool = false;
+        defer if (!load_ok) self.deinit();
         self.byte_arena = tiger.alloc_host_zeroed(u8, byte_arena_capacity);
         self.id_to_slice = tiger.alloc_host_zeroed(TokenSlice, vocab_id_capacity);
         self.vocab_table = tiger.alloc_host_zeroed(VocabHashSlot, vocab_hash_slots);
@@ -188,7 +192,8 @@ pub const Tokenizer = struct {
         var top_iter: u32 = 0;
         while (pos < data.len and top_iter < 64) : (top_iter += 1) {
             skip_ws(data, &pos);
-            if (pos < data.len and data[pos] == '}') {
+            if (pos >= data.len) break;
+            if (data[pos] == '}') {
                 pos += 1;
                 break;
             }
@@ -203,7 +208,8 @@ pub const Tokenizer = struct {
                 var added_iter: u32 = 0;
                 while (pos < data.len and added_iter < special_tokens_max * 4) : (added_iter += 1) {
                     skip_ws(data, &pos);
-                    if (pos < data.len and data[pos] == ']') {
+                    if (pos >= data.len) return false;
+                    if (data[pos] == ']') {
                         pos += 1;
                         break;
                     }
@@ -214,7 +220,8 @@ pub const Tokenizer = struct {
                         var field_iter: u32 = 0;
                         while (pos < data.len and field_iter < 32) : (field_iter += 1) {
                             skip_ws(data, &pos);
-                            if (pos < data.len and data[pos] == '}') {
+                            if (pos >= data.len) return false;
+                            if (data[pos] == '}') {
                                 pos += 1;
                                 break;
                             }
@@ -223,7 +230,12 @@ pub const Tokenizer = struct {
                             if (pos < data.len and data[pos] == ':') pos += 1;
                             skip_ws(data, &pos);
                             if (std.mem.eql(u8, fk, "id")) {
-                                aid = @intCast(parse_i64(data, &pos));
+                                const raw_id = parse_i64(data, &pos);
+                                if (raw_id >= 0 and raw_id < vocab_id_capacity) {
+                                    aid = @intCast(raw_id);
+                                } else {
+                                    aid = -1;
+                                }
                             } else if (std.mem.eql(u8, fk, "content")) {
                                 const content = parse_json_string(data, &pos, &unescape_buf_b) orelse return false;
                                 content_len = content.len;
@@ -235,7 +247,7 @@ pub const Tokenizer = struct {
                         }
                         if (aid >= 0 and content_len > 0) {
                             const uid: u32 = @intCast(aid);
-                            tiger.assert(uid < vocab_id_capacity);
+                            if (uid >= vocab_id_capacity or self.special_count >= special_tokens_max) return false;
                             const off = self.store_arena_bytes(unescape_buf_b[0..content_len]);
                             self.id_to_slice[uid] = .{
                                 .offset = off,
@@ -243,7 +255,6 @@ pub const Tokenizer = struct {
                                 .is_special = 1,
                             };
                             if (uid > self.max_token_id) self.max_token_id = uid;
-                            tiger.assert(self.special_count < special_tokens_max);
                             self.special_tokens[self.special_count] = .{
                                 .offset = off,
                                 .length = @intCast(content_len),
@@ -262,7 +273,8 @@ pub const Tokenizer = struct {
                 var model_iter: u32 = 0;
                 while (pos < data.len and model_iter < 64) : (model_iter += 1) {
                     skip_ws(data, &pos);
-                    if (pos < data.len and data[pos] == '}') {
+                    if (pos >= data.len) break;
+                    if (data[pos] == '}') {
                         pos += 1;
                         break;
                     }
@@ -277,17 +289,18 @@ pub const Tokenizer = struct {
                         var vocab_iter: u32 = 0;
                         while (pos < data.len and vocab_iter < vocab_id_capacity) : (vocab_iter += 1) {
                             skip_ws(data, &pos);
-                            if (pos < data.len and data[pos] == '}') {
+                            if (pos >= data.len) break;
+                            if (data[pos] == '}') {
                                 pos += 1;
                                 break;
                             }
                             const tok_str = parse_json_string(data, &pos, &unescape_buf_a) orelse return false;
                             skip_ws(data, &pos);
                             if (pos < data.len and data[pos] == ':') pos += 1;
-                            const id: i32 = @intCast(parse_i64(data, &pos));
-                            tiger.assert(id >= 0);
+                            const id_raw = parse_i64(data, &pos);
+                            if (id_raw < 0 or id_raw >= vocab_id_capacity) return false;
+                            const id: i32 = @intCast(id_raw);
                             const uid: u32 = @intCast(id);
-                            tiger.assert(uid < vocab_id_capacity);
 
                             const raw = decode_byte_level(tok_str, &raw_buf_a);
                             const off = self.store_arena_bytes(raw);
@@ -326,7 +339,8 @@ pub const Tokenizer = struct {
             var merge_iter: u32 = 0;
             while (mp < data.len and merge_iter < 600_000) : (merge_iter += 1) {
                 skip_ws(data, &mp);
-                if (mp < data.len and data[mp] == ']') break;
+                if (mp >= data.len) return false;
+                if (data[mp] == ']') break;
 
                 var a_slice: []const u8 = &.{};
                 var b_slice: []const u8 = &.{};
@@ -415,7 +429,8 @@ pub const Tokenizer = struct {
             "[tokenizer] Loaded {d} vocab + {d} merges + {d} special tokens in {d:.1}ms (arena={d:.2} MiB)\n",
             .{ self.vocab_count, self.merge_count, self.special_count, elapsed_ms, @as(f64, @floatFromInt(self.byte_arena_used)) / (1024.0 * 1024.0) },
         );
-        tiger.assert(self.vocab_count > 0);
+        if (self.vocab_count == 0) return false;
+        load_ok = true;
         return true;
     }
 
@@ -967,21 +982,36 @@ inline fn next_utf8(s: []const u8, pos: *usize) u32 {
     if (c0 < 0x80) return c0;
     if ((c0 & 0xE0) == 0xC0 and pos.* < s.len) {
         const c1: u32 = s[pos.*];
-        pos.* += 1;
-        return ((c0 & 0x1F) << 6) | (c1 & 0x3F);
+        if ((c1 & 0xC0) == 0x80) {
+            const cp = ((c0 & 0x1F) << 6) | (c1 & 0x3F);
+            if (cp >= 0x80) {
+                pos.* += 1;
+                return cp;
+            }
+        }
     }
     if ((c0 & 0xF0) == 0xE0 and pos.* + 1 < s.len) {
         const c1: u32 = s[pos.*];
         const c2: u32 = s[pos.* + 1];
-        pos.* += 2;
-        return ((c0 & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F);
+        if ((c1 & 0xC0) == 0x80 and (c2 & 0xC0) == 0x80) {
+            const cp = ((c0 & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F);
+            if (cp >= 0x800 and !(cp >= 0xD800 and cp <= 0xDFFF)) {
+                pos.* += 2;
+                return cp;
+            }
+        }
     }
     if ((c0 & 0xF8) == 0xF0 and pos.* + 2 < s.len) {
         const c1: u32 = s[pos.*];
         const c2: u32 = s[pos.* + 1];
         const c3: u32 = s[pos.* + 2];
-        pos.* += 3;
-        return ((c0 & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
+        if ((c1 & 0xC0) == 0x80 and (c2 & 0xC0) == 0x80 and (c3 & 0xC0) == 0x80) {
+            const cp = ((c0 & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
+            if (cp >= 0x10000 and cp <= 0x10FFFF) {
+                pos.* += 3;
+                return cp;
+            }
+        }
     }
     return c0;
 }
@@ -1165,19 +1195,24 @@ fn append_utf8_codepoint(out: []u8, out_len: *usize, cp: u32) bool {
 pub fn parse_json_string(data: []const u8, pos: *usize, out_buf: []u8) ?[]const u8 {
     skip_ws(data, pos);
     if (pos.* >= data.len or data[pos.*] != '"') return null;
-    pos.* += 1;
+    const saved_pos = pos.*;
+    var cur = saved_pos + 1;
 
-    // Fast path: check if string has no escapes before closing quote -> zero copy?
     // Copy into out_buf so callers always own a contiguous decoded slice.
+    // On any error (including out_buf overflow), pos.* remains at the opening '"'
+    // so callers can cleanly recover with skip_json_value(data, pos).
     var out_len: usize = 0;
-    while (pos.* < data.len) {
-        const c = data[pos.*];
-        pos.* += 1;
-        if (c == '"') return out_buf[0..out_len];
+    while (cur < data.len) {
+        const c = data[cur];
+        cur += 1;
+        if (c == '"') {
+            pos.* = cur;
+            return out_buf[0..out_len];
+        }
         if (c == '\\') {
-            if (pos.* >= data.len) return null;
-            const esc = data[pos.*];
-            pos.* += 1;
+            if (cur >= data.len) return null;
+            const esc = data[cur];
+            cur += 1;
             switch (esc) {
                 '"' => {
                     if (out_len >= out_buf.len) return null;
@@ -1220,13 +1255,13 @@ pub fn parse_json_string(data: []const u8, pos: *usize, out_buf: []u8) ?[]const 
                     out_len += 1;
                 },
                 'u' => {
-                    var cp = parse_hex4(data, pos.*) orelse return null;
-                    pos.* += 4;
-                    if (cp >= 0xD800 and cp <= 0xDBFF and pos.* + 6 <= data.len and data[pos.*] == '\\' and data[pos.* + 1] == 'u') {
-                        const lo = parse_hex4(data, pos.* + 2) orelse return null;
+                    var cp = parse_hex4(data, cur) orelse return null;
+                    cur += 4;
+                    if (cp >= 0xD800 and cp <= 0xDBFF and cur + 6 <= data.len and data[cur] == '\\' and data[cur + 1] == 'u') {
+                        const lo = parse_hex4(data, cur + 2) orelse return null;
                         if (lo >= 0xDC00 and lo <= 0xDFFF) {
                             cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                            pos.* += 6;
+                            cur += 6;
                         }
                     }
                     if (!append_utf8_codepoint(out_buf, &out_len, cp)) return null;

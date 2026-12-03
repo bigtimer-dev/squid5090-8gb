@@ -109,7 +109,7 @@ int squid_image_probe(const uint8_t* buf, size_t len, int* w, int* h) {
         *h = (int)ph;
     } else if (fmt == FMT_JPEG) {
         if (len > 0xFFFFFFFFu) return -1;
-#ifdef TJPARAM_SCANLIMIT
+#if defined(TURBOJPEG_VERSION_NUMBER) && TURBOJPEG_VERSION_NUMBER >= 3000000
         tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
         if (!tj) return -1;
         (void)tj3Set(tj, TJPARAM_SCANLIMIT, SQUID_JPEG_MAX_SCANS);
@@ -177,7 +177,7 @@ uint8_t* squid_image_decode_rgb(const uint8_t* buf, size_t len, int* w, int* h) 
         return px;  // realloc-free: the RGB data is a prefix of the buffer
     }
     if (fmt == FMT_JPEG) {
-#ifdef TJPARAM_SCANLIMIT
+#if defined(TURBOJPEG_VERSION_NUMBER) && TURBOJPEG_VERSION_NUMBER >= 3000000
         tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
         if (!tj) return NULL;
         (void)tj3Set(tj, TJPARAM_SCANLIMIT, SQUID_JPEG_MAX_SCANS);
@@ -192,8 +192,12 @@ uint8_t* squid_image_decode_rgb(const uint8_t* buf, size_t len, int* w, int* h) 
         }
         uint8_t* px = (uint8_t*)malloc(pixels * 3);
         if (px && tj3Decompress8(tj, buf, len, px, 0, TJPF_RGB) != 0) {
-            free(px);
-            px = NULL;
+            // TurboJPEG returns -1 on non-fatal warnings (e.g., extraneous trailing bytes);
+            // only treat TJERR_FATAL as a decode failure.
+            if (tj3GetErrorCode(tj) != TJERR_WARNING) {
+                free(px);
+                px = NULL;
+            }
         }
         tj3Destroy(tj);
         return px;
@@ -206,8 +210,15 @@ uint8_t* squid_image_decode_rgb(const uint8_t* buf, size_t len, int* w, int* h) 
 #endif
         uint8_t* px = (uint8_t*)malloc(pixels * 3);
         if (px && tjDecompress2(tj, buf, (unsigned long)len, px, *w, 0, *h, TJPF_RGB, flags) != 0) {
+#ifdef TJ_NUMERR
+            if (tjGetErrorCode(tj) != TJERR_WARNING) {
+                free(px);
+                px = NULL;
+            }
+#else
             free(px);
             px = NULL;
+#endif
         }
         tjDestroy(tj);
         return px;

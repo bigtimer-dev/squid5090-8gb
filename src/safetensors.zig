@@ -124,7 +124,11 @@ pub const SafetensorsFile = struct {
         var got: usize = 0;
         while (got < span) {
             const r: isize = tiger.pread(self.direct_fd, buf + got, span - got, @intCast(a0 + got));
-            if (r <= 0) break; // short read only at EOF (last partial block)
+            if (r < 0) {
+                if (tiger.get_errno() == tiger.EINTR) continue;
+                break;
+            }
+            if (r == 0) break; // short read only at EOF (last partial block)
             got += @intCast(r);
         }
         tiger.assert(a0 + got >= end);

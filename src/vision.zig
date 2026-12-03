@@ -113,45 +113,60 @@ pub fn probe(bytes: []const u8) ProbeResult {
     return .{ .ok = .{ .w = @intCast(w), .h = @intCast(h) } };
 }
 
-/// Base64 (standard or URL-safe alphabet) into `out`; skips whitespace, JSON's `\/`, `\n`, `\r`, `\t` escapes and padding.
+fn hex_nibble_u8(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return null;
+}
+
+/// Base64 (standard or URL-safe alphabet) into `out`; skips whitespace, JSON's `\/`, `\n`, `\r`, `\t`, `\u00XX`
+/// escapes and trailing `=` padding (rejecting misplaced padding or stray single-char tails).
 pub fn base64_decode(src: []const u8, out: []u8) ?usize {
     var acc: u32 = 0;
     var bits: u5 = 0;
     var n: usize = 0;
+    var pad_count: u8 = 0;
     var i: usize = 0;
     while (i < src.len) : (i += 1) {
-        const c = src[i];
+        var c: u8 = src[i];
         if (c == '\\') {
             if (i + 1 >= src.len) return null;
             switch (src[i + 1]) {
                 '/' => {
                     i += 1;
-                    // fall through to decode '/' as 63
-                    acc = (acc << 6) | 63;
-                    bits += 6;
-                    if (bits >= 8) {
-                        bits -= 8;
-                        if (n >= out.len) return null;
-                        out[n] = @truncate(acc >> bits);
-                        n += 1;
-                        acc &= (@as(u32, 1) << bits) - 1;
-                    }
-                    continue;
+                    c = '/';
                 },
                 'n', 'r', 't' => {
                     i += 1;
                     continue;
                 },
+                'u' => {
+                    if (i + 5 >= src.len) return null;
+                    const h0 = hex_nibble_u8(src[i + 2]) orelse return null;
+                    const h1 = hex_nibble_u8(src[i + 3]) orelse return null;
+                    const h2 = hex_nibble_u8(src[i + 4]) orelse return null;
+                    const h3 = hex_nibble_u8(src[i + 5]) orelse return null;
+                    if (h0 != 0 or h1 != 0) return null;
+                    c = (h2 << 4) | h3;
+                    i += 5;
+                },
                 else => return null,
             }
         }
+        if (c == ' ' or c == '\n' or c == '\r' or c == '\t') continue;
+        if (c == '=') {
+            pad_count += 1;
+            if (pad_count > 2) return null;
+            continue;
+        }
+        if (pad_count > 0) return null; // non-whitespace after '=' padding is invalid
         const v: u32 = switch (c) {
             'A'...'Z' => c - 'A',
             'a'...'z' => c - 'a' + 26,
             '0'...'9' => c - '0' + 52,
             '+', '-' => 62,
             '/', '_' => 63,
-            '=', ' ', '\n', '\r', '\t' => continue,
             else => return null,
         };
         acc = (acc << 6) | v;
@@ -164,6 +179,10 @@ pub fn base64_decode(src: []const u8, out: []u8) ?usize {
             acc &= (@as(u32, 1) << bits) - 1;
         }
     }
+    // Reject impossible base64 lengths (6 leftover bits = 1 mod 4 chars) or inconsistent padding count.
+    if (bits == 6) return null;
+    if (pad_count == 1 and bits != 2) return null;
+    if (pad_count == 2 and bits != 4) return null;
     return n;
 }
 

@@ -308,11 +308,12 @@ __global__ void __launch_bounds__(256) v_merge_kernel(const float* __restrict__ 
     }
 }
 
-void vgemm(cublasHandle_t h, const void* W, const __half* X, float* Y, int out, int n, int in, int ldy) {
+cublasStatus_t vgemm(cublasHandle_t h, const void* W, const __half* X, float* Y, int out, int n, int in, int ldy) {
     const float alpha = 1.0f, beta = 0.0f;
     const cublasStatus_t st = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &alpha, W, CUDA_R_16F, in, X, CUDA_R_16F, in,
                                            &beta, Y, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (st != CUBLAS_STATUS_SUCCESS) fprintf(stderr, "[vision] cublasGemmEx failed: %d (out=%d n=%d in=%d)\n", int(st), out, n, in);
+    return st;
 }
 
 inline unsigned blocks_for(size_t count, int bs) { return unsigned((count + bs - 1) / bs); }
@@ -350,74 +351,90 @@ int32_t squid_vision_forward(const SquidVisionArgs* a, void* stream_v) {
     const Scratch s = layout(static_cast<uint8_t*>(a->scratch), n);
     if (s.total > a->scratch_bytes) return -2;
     if (!g_copy) {
-        if (cudaStreamCreateWithFlags(&g_copy, cudaStreamNonBlocking) != cudaSuccess) return -3;
-        cudaEventCreateWithFlags(&g_start, cudaEventDisableTiming);
-        for (int i = 0; i < 2; ++i) {
-            cudaEventCreateWithFlags(&g_up[i], cudaEventDisableTiming);
-            cudaEventCreateWithFlags(&g_free[i], cudaEventDisableTiming);
+        bool ok = (cudaStreamCreateWithFlags(&g_copy, cudaStreamNonBlocking) == cudaSuccess) &&
+                  (cudaEventCreateWithFlags(&g_start, cudaEventDisableTiming) == cudaSuccess);
+        for (int i = 0; ok && i < 2; ++i) {
+            ok = (cudaEventCreateWithFlags(&g_up[i], cudaEventDisableTiming) == cudaSuccess) &&
+                 (cudaEventCreateWithFlags(&g_free[i], cudaEventDisableTiming) == cudaSuccess);
+        }
+        if (!ok) {
+            for (int i = 0; i < 2; ++i) {
+                if (g_free[i]) { cudaEventDestroy(g_free[i]); g_free[i] = nullptr; }
+                if (g_up[i]) { cudaEventDestroy(g_up[i]); g_up[i] = nullptr; }
+            }
+            if (g_start) { cudaEventDestroy(g_start); g_start = nullptr; }
+            if (g_copy) { cudaStreamDestroy(g_copy); g_copy = nullptr; }
+            return -3;
         }
     }
     cublasHandle_t cb = static_cast<cublasHandle_t>(squid::prefill_cublas_handle(st));
     const uint8_t* layers = static_cast<const uint8_t*>(a->layers);
+    cudaError_t ce = cudaSuccess;
+    cublasStatus_t cbe = CUBLAS_STATUS_SUCCESS;
+    auto chk_cu = [&](cudaError_t e) { if (ce == cudaSuccess && e != cudaSuccess) ce = e; };
+    auto chk_cb = [&](cublasStatus_t s_cb) { if (cbe == CUBLAS_STATUS_SUCCESS && s_cb != CUBLAS_STATUS_SUCCESS) cbe = s_cb; };
 
     // The copy stream may only touch the scratch after everything already queued on `st` (prefill, cache uploads).
-    cudaEventRecord(g_start, st);
-    cudaStreamWaitEvent(g_copy, g_start, 0);
-    cudaMemcpyAsync(s.slot[0], layers, LAYER_BYTES, cudaMemcpyHostToDevice, g_copy);
-    cudaEventRecord(g_up[0], g_copy);
+    chk_cu(cudaEventRecord(g_start, st));
+    chk_cu(cudaStreamWaitEvent(g_copy, g_start, 0));
+    chk_cu(cudaMemcpyAsync(s.slot[0], layers, LAYER_BYTES, cudaMemcpyHostToDevice, g_copy));
+    chk_cu(cudaEventRecord(g_up[0], g_copy));
 
-    cudaMemcpyAsync(s.glob, a->glob, GLOB_BYTES, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(s.rope, a->rope, size_t(gw + gh + 2) * 32 * 4, cudaMemcpyHostToDevice, st);
+    chk_cu(cudaMemcpyAsync(s.glob, a->glob, GLOB_BYTES, cudaMemcpyHostToDevice, st));
+    chk_cu(cudaMemcpyAsync(s.rope, a->rope, size_t(gw + gh + 2) * 32 * 4, cudaMemcpyHostToDevice, st));
     __half* patches16 = reinterpret_cast<__half*>(s.fc32);
-    cudaMemcpyAsync(patches16, a->patches, size_t(P) * VPATCH_IN * 2, cudaMemcpyHostToDevice, st);
+    chk_cu(cudaMemcpyAsync(patches16, a->patches, size_t(P) * VPATCH_IN * 2, cudaMemcpyHostToDevice, st));
 
     const float* gpos = reinterpret_cast<const float*>(s.glob + G_POS);
     const float* gvec = reinterpret_cast<const float*>(s.glob + G_CLS);
-    vgemm(cb, s.glob + G_PATCH_W, patches16, s.x + VD, VD, P, VPATCH_IN, VD);
+    chk_cb(vgemm(cb, s.glob + G_PATCH_W, patches16, s.x + VD, VD, P, VPATCH_IN, VD));
     v_embed_kernel<<<n, 256, 0, st>>>(s.x, gpos, gvec, gvec + VD, gw, gh);
     v_layernorm_kernel<float><<<n, 256, 0, st>>>(s.x, gvec + 2 * VD, gvec + 3 * VD, s.x);
-    if (a->dbg) cudaMemcpyAsync(a->dbg, s.x, size_t(n) * VD * 4, cudaMemcpyDeviceToHost, st);
+    if (a->dbg) chk_cu(cudaMemcpyAsync(a->dbg, s.x, size_t(n) * VD * 4, cudaMemcpyDeviceToHost, st));
 
     const size_t nd = size_t(n) * VD;
     for (int l = 0; l < VLAYERS; ++l) {
         const int k = l & 1;
         if (l + 1 < VLAYERS) {
-            if (l >= 1) cudaStreamWaitEvent(g_copy, g_free[k ^ 1], 0);
-            cudaMemcpyAsync(s.slot[k ^ 1], layers + size_t(l + 1) * LAYER_BYTES, LAYER_BYTES, cudaMemcpyHostToDevice, g_copy);
-            cudaEventRecord(g_up[k ^ 1], g_copy);
+            if (l >= 1) chk_cu(cudaStreamWaitEvent(g_copy, g_free[k ^ 1], 0));
+            chk_cu(cudaMemcpyAsync(s.slot[k ^ 1], layers + size_t(l + 1) * LAYER_BYTES, LAYER_BYTES, cudaMemcpyHostToDevice, g_copy));
+            chk_cu(cudaEventRecord(g_up[k ^ 1], g_copy));
         }
-        cudaStreamWaitEvent(st, g_up[k], 0);
+        chk_cu(cudaStreamWaitEvent(st, g_up[k], 0));
         const uint8_t* lw = s.slot[k];
         const float* vec = reinterpret_cast<const float*>(lw + L_VEC);
 
         v_layernorm_kernel<__half><<<n, 256, 0, st>>>(s.x, vec + LV_LN1_W, vec + LV_LN1_B, s.h16);
-        vgemm(cb, lw + L_QKV_W, s.h16, s.qkv, 3 * VD, n, VD, 3 * VD);
+        chk_cb(vgemm(cb, lw + L_QKV_W, s.h16, s.qkv, 3 * VD, n, VD, 3 * VD));
         v_qkv_rope_kernel<<<n, 256, 0, st>>>(s.qkv, vec + LV_QKV_B, s.rope, gw, gh);
         v_attn_kernel<<<dim3((n + ATT_BQ - 1) / ATT_BQ, VHEADS), ATT_BQ, 0, st>>>(s.qkv, s.a16, n);
-        vgemm(cb, lw + L_O_W, s.a16, s.y, VD, n, VD, VD);
+        chk_cb(vgemm(cb, lw + L_O_W, s.a16, s.y, VD, n, VD, VD));
         v_resid_kernel<<<blocks_for(nd, 256), 256, 0, st>>>(s.x, s.y, vec + LV_O_B, vec + LV_LS1, nd);
 
         v_layernorm_kernel<__half><<<n, 256, 0, st>>>(s.x, vec + LV_LN2_W, vec + LV_LN2_B, s.h16);
-        vgemm(cb, lw + L_FC_W, s.h16, s.fc32, VFF, n, VD, VFF);
+        chk_cb(vgemm(cb, lw + L_FC_W, s.h16, s.fc32, VFF, n, VD, VFF));
         v_gelu_kernel<<<blocks_for(size_t(n) * VFF, 256), 256, 0, st>>>(s.fc32, vec + LV_FC_B, s.fc16, size_t(n) * VFF, VFF);
-        vgemm(cb, lw + L_PR_W, s.fc16, s.y, VD, n, VFF, VD);
+        chk_cb(vgemm(cb, lw + L_PR_W, s.fc16, s.y, VD, n, VFF, VD));
         v_resid_kernel<<<blocks_for(nd, 256), 256, 0, st>>>(s.x, s.y, vec + LV_PR_B, vec + LV_LS2, nd);
-        cudaEventRecord(g_free[k], st);
-        if (l == 0 && a->dbg) cudaMemcpyAsync(a->dbg + nd, s.x, nd * 4, cudaMemcpyDeviceToHost, st);
+        chk_cu(cudaEventRecord(g_free[k], st));
+        if (l == 0 && a->dbg) chk_cu(cudaMemcpyAsync(a->dbg + nd, s.x, nd * 4, cudaMemcpyDeviceToHost, st));
     }
-    if (a->dbg) cudaMemcpyAsync(a->dbg + 2 * nd, s.x, nd * 4, cudaMemcpyDeviceToHost, st);
+    if (a->dbg) chk_cu(cudaMemcpyAsync(a->dbg + 2 * nd, s.x, nd * 4, cudaMemcpyDeviceToHost, st));
 
     // Projector: its 50 MiB span both slots, both free once the last layer is done (stream order on `st`).
-    cudaMemcpyAsync(s.slot[0], a->proj, PROJ_BYTES, cudaMemcpyHostToDevice, st);
+    chk_cu(cudaMemcpyAsync(s.slot[0], a->proj, PROJ_BYTES, cudaMemcpyHostToDevice, st));
     v_merge_kernel<<<T, 256, 0, st>>>(s.x, s.h16, gw);
-    vgemm(cb, s.slot[0] + P_IN_W, s.h16, s.fc32, VMERGED, T, VMERGED, VMERGED);
+    chk_cb(vgemm(cb, s.slot[0] + P_IN_W, s.h16, s.fc32, VMERGED, T, VMERGED, VMERGED));
     v_gelu_kernel<<<blocks_for(size_t(T) * VMERGED, 256), 256, 0, st>>>(s.fc32, nullptr, s.fc16, size_t(T) * VMERGED, VMERGED);
-    vgemm(cb, s.slot[0] + P_OUT_W, s.fc16, s.qkv, VOUT, T, VMERGED, VOUT);
-    cudaMemcpyAsync(a->out, s.qkv, size_t(T) * VOUT * 4, cudaMemcpyDeviceToHost, st);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        fprintf(stderr, "[vision] CUDA error: %s\n", cudaGetErrorString(e));
+    chk_cb(vgemm(cb, s.slot[0] + P_OUT_W, s.fc16, s.qkv, VOUT, T, VMERGED, VOUT));
+    chk_cu(cudaMemcpyAsync(a->out, s.qkv, size_t(T) * VOUT * 4, cudaMemcpyDeviceToHost, st));
+    chk_cu(cudaGetLastError());
+    if (ce != cudaSuccess) {
+        fprintf(stderr, "[vision] CUDA error: %s\n", cudaGetErrorString(ce));
         return -4;
+    }
+    if (cbe != CUBLAS_STATUS_SUCCESS) {
+        return -5;
     }
     return 0;
 }

@@ -418,7 +418,14 @@ static size_t thp_len(size_t bytes) {
     return (bytes + huge - 1) & ~(huge - 1);
 }
 int32_t squid_cuda_malloc_host_thp(void** ptr, size_t bytes, size_t* thp_bytes) {
-    const size_t huge = size_t(2) << 20, len = thp_len(bytes);
+    if (bytes == 0) {
+        if (ptr) *ptr = nullptr;
+        if (thp_bytes) *thp_bytes = 0;
+        return 0;
+    }
+    const size_t huge = size_t(2) << 20;
+    if (bytes > SIZE_MAX - 2 * huge) return -1;
+    const size_t len = thp_len(bytes);
     char* raw = static_cast<char*>(mmap(nullptr, len + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     if (raw == MAP_FAILED) return -1;
     char* p = reinterpret_cast<char*>((reinterpret_cast<uintptr_t>(raw) + huge - 1) & ~(uintptr_t)(huge - 1));
@@ -426,7 +433,7 @@ int32_t squid_cuda_malloc_host_thp(void** ptr, size_t bytes, size_t* thp_bytes) 
     if (raw + len + huge > p + len) munmap(p + len, (raw + len + huge) - (p + len));
     madvise(p, len, MADV_HUGEPAGE);
     for (size_t o = 0; o < len; o += huge) p[o] = 0;  // one fault per 2 MiB (falls back to 4 KiB pages if none free)
-    *thp_bytes = 0;
+    size_t huge_found = 0;
     if (FILE* f = fopen("/proc/self/smaps", "r")) {
         char line[512];
         bool in = false;
@@ -436,11 +443,12 @@ int32_t squid_cuda_malloc_host_thp(void** ptr, size_t bytes, size_t* thp_bytes) 
                 in = a <= reinterpret_cast<uintptr_t>(p) && reinterpret_cast<uintptr_t>(p) < b;
             } else if (in) {
                 unsigned long kb = 0;
-                if (sscanf(line, "AnonHugePages: %lu kB", &kb) == 1) *thp_bytes += size_t(kb) << 10;
+                if (sscanf(line, "AnonHugePages: %lu kB", &kb) == 1) huge_found += size_t(kb) << 10;
             }
         }
         fclose(f);
     }
+    if (thp_bytes) *thp_bytes = huge_found;
     const cudaError_t e = cudaHostRegister(p, len, cudaHostRegisterMapped | cudaHostRegisterPortable);
     if (e != cudaSuccess) {
         munmap(p, len);
@@ -450,6 +458,7 @@ int32_t squid_cuda_malloc_host_thp(void** ptr, size_t bytes, size_t* thp_bytes) 
     return 0;
 }
 int32_t squid_cuda_free_host_thp(void* ptr, size_t bytes) {
+    if (!ptr || bytes == 0) return 0;
     const cudaError_t e = cudaHostUnregister(ptr);
     munmap(ptr, thp_len(bytes));
     return (int32_t)e;
@@ -513,9 +522,10 @@ int32_t squid_cuda_stream_wait_event(void* stream, void* ev) {
     return (int32_t)cudaStreamWaitEvent(static_cast<cudaStream_t>(stream), static_cast<cudaEvent_t>(ev), 0);
 }
 int32_t squid_cuda_graph_begin(void* stream) {
-    return (int32_t)cudaStreamBeginCapture(static_cast<cudaStream_t>(stream), cudaStreamCaptureModeGlobal);
+    return (int32_t)cudaStreamBeginCapture(static_cast<cudaStream_t>(stream), cudaStreamCaptureModeThreadLocal);
 }
 int32_t squid_cuda_graph_end_instantiate(void* stream, void** out_exec) {
+    *out_exec = nullptr;
     cudaGraph_t graph = nullptr;
     cudaError_t e = cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &graph);
     if (e != cudaSuccess) return (int32_t)e;
@@ -541,12 +551,14 @@ float squid_pack_bf16_to_nvfp4(
     size_t n = (size_t)rows * cols;
     int grid = (int)std::min<size_t>((n + 255) / 256, 2048);
     z_bf16_amax_kernel<<<grid, 256>>>(static_cast<const __nv_bfloat16*>(src_bf16_dev), n, d_amax_scratch);
+    CUDA_CHECK(cudaGetLastError());
     float h_amax = 0.0f;
     CUDA_CHECK(cudaMemcpy(&h_amax, d_amax_scratch, sizeof(float), cudaMemcpyDeviceToHost));
     float gscale = std::max(h_amax / (448.0f * 6.0f), 1e-12f);
     size_t total_blocks = (size_t)rows * (cols / 16);
     z_quant_bf16_to_nvfp4_kernel<<<(int)((total_blocks + 255) / 256), 256>>>(
         static_cast<const __nv_bfloat16*>(src_bf16_dev), static_cast<uint8_t*>(dst_data), dst_scales, rows, cols, gscale);
+    CUDA_CHECK(cudaGetLastError());
     return gscale;
 }
 
@@ -554,6 +566,7 @@ void squid_pack_bf16_to_fp8(
     const void* src_bf16_dev, void* dst_data, float* dst_row_scales, int32_t rows, int32_t cols) {
     z_quant_bf16_to_fp8_kernel<<<rows, 256>>>(
         static_cast<const __nv_bfloat16*>(src_bf16_dev), static_cast<uint8_t*>(dst_data), dst_row_scales, rows, cols);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void squid_convert_mxfp8_to_nvfp4_experts(
@@ -561,15 +574,18 @@ void squid_convert_mxfp8_to_nvfp4_experts(
     uint8_t* dst_w, uint8_t* dst_s, float* dst_expert_scale,
     int32_t n_experts, int32_t rows, int32_t cols) {
     z_mxfp8_expert_amax_kernel<<<n_experts, 256>>>(src_w, src_s, dst_expert_scale, rows, cols);
+    CUDA_CHECK(cudaGetLastError());
     size_t total_blocks = (size_t)n_experts * rows * (cols / 16);
     z_mxfp8_to_nvfp4_expert_kernel<<<(int)((total_blocks + 255) / 256), 256>>>(
         src_w, src_s, dst_expert_scale, dst_w, dst_s, n_experts, rows, cols);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void squid_split_dspark_rnn(const void* src_bf16, void* w_sp, void* w_h, void* w_f) {
     z_split_dspark_rnn_kernel<<<768, 256>>>(
         static_cast<const __nv_bfloat16*>(src_bf16),
         static_cast<__nv_bfloat16*>(w_sp), static_cast<__nv_bfloat16*>(w_h), static_cast<__nv_bfloat16*>(w_f));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void squid_compute_dspark_fold(
@@ -578,9 +594,11 @@ void squid_compute_dspark_fold(
     dim3 fb_blk(32, 8);
     z_compute_dspark_fold_bias_kernel<<<(V + 7) / 8, fb_blk>>>(
         static_cast<const __nv_bfloat16*>(unembed_bf16), static_cast<const __nv_bfloat16*>(hidden_out_b), fold_b, V, K);
+    CUDA_CHECK(cudaGetLastError());
     z_compute_dspark_fold_w_kernel<<<V, 256>>>(
         static_cast<const __nv_bfloat16*>(unembed_bf16), static_cast<const __nv_bfloat16*>(hidden_out_w),
         static_cast<__nv_bfloat16*>(fold_bf16_out), V, K, R);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // --- Inference Kernel Trampolines ---
@@ -934,9 +952,15 @@ int32_t squid_adaptive_graph_create(
     }
 
     // Async D2H copy of verified outputs right after the switch node finishes!
-    cudaMemcpyAsync(h_accepted, d_accepted, MTP_BLOCK_SIZE * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
-    cudaMemcpyAsync(h_num_acc, d_num_acc, sizeof(int32_t), cudaMemcpyDeviceToHost, s);
-    cudaMemcpyAsync(h_chosen_width, d_chosen_width, sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+    err = cudaMemcpyAsync(h_accepted, d_accepted, MTP_BLOCK_SIZE * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+    if (err == cudaSuccess)
+        err = cudaMemcpyAsync(h_num_acc, d_num_acc, sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+    if (err == cudaSuccess)
+        err = cudaMemcpyAsync(h_chosen_width, d_chosen_width, sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+    if (err != cudaSuccess) {
+        cudaGraph_t disc = nullptr; cudaStreamEndCapture(s, &disc);
+        cudaGraphDestroy(ag->root_graph); delete ag; return (int32_t)err;
+    }
 
     cudaGraph_t out_g = nullptr;
     err = cudaStreamEndCapture(s, &out_g);

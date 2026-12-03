@@ -295,7 +295,12 @@ const InklingStreamParser = struct {
             tokenizer_mod.skip_ws(raw, &pos);
 
             if (std.mem.eql(u8, k, "name")) {
-                name_slice = tokenizer_mod.parse_json_string(raw, &pos, &name_buf) orelse "";
+                if (tokenizer_mod.parse_json_string(raw, &pos, &name_buf)) |ns| {
+                    name_slice = ns;
+                } else {
+                    name_slice = "";
+                    tokenizer_mod.skip_json_value(raw, &pos);
+                }
             } else if (std.mem.eql(u8, k, "args") or std.mem.eql(u8, k, "arguments")) {
                 const start = pos;
                 tokenizer_mod.skip_json_value(raw, &pos);
@@ -800,7 +805,7 @@ fn handle_chat_completions(
             if (tokenizer_mod.parse_json_string(body, &pos, &req_model_buf)) |ms| req_model = ms else tokenizer_mod.skip_json_value(body, &pos);
         } else if (std.mem.eql(u8, k, "reasoning_effort")) {
             if (pos < body.len and body[pos] == '"') {
-                if (tokenizer_mod.parse_json_string(body, &pos, &effort_buf)) |es| effort = es;
+                if (tokenizer_mod.parse_json_string(body, &pos, &effort_buf)) |es| effort = es else tokenizer_mod.skip_json_value(body, &pos);
             } else {
                 const start = pos;
                 tokenizer_mod.skip_json_value(body, &pos);
@@ -1079,12 +1084,16 @@ fn handle_chat_completions(
                     }
                     const hold: usize = if (self.stops.max_len > 1) self.stops.max_len - 1 else 0;
                     if (full.len > self.emitted_len + hold) {
-                        const send_end = full.len - hold;
-                        if (!send_chat_sse_delta(self.fd, self.sse_buf, self.req_id, self.created, self.req_model, .content, full[self.emitted_len..send_end], null, null)) {
-                            self.conn_ok = false;
-                            return false;
+                        const cand_end = full.len - hold;
+                        const valid_n = valid_utf8_prefix_len(full[self.emitted_len..cand_end]);
+                        if (valid_n > 0) {
+                            const send_end = self.emitted_len + valid_n;
+                            if (!send_chat_sse_delta(self.fd, self.sse_buf, self.req_id, self.created, self.req_model, .content, full[self.emitted_len..send_end], null, null)) {
+                                self.conn_ok = false;
+                                return false;
+                            }
+                            self.emitted_len = send_end;
                         }
-                        self.emitted_len = send_end;
                     }
                 } else {
                     if (!send_chat_sse_delta(self.fd, self.sse_buf, self.req_id, self.created, self.req_model, .content, delta.content, null, null)) {
@@ -1361,6 +1370,9 @@ fn handle_text_completions(
     }
 
     if (!send_sse_headers(fd)) return;
+    if (echo and prompt.len > 0) {
+        if (!send_text_sse_chunk(fd, buffers.sse_buf, req_id, created, req_model, prompt, null)) return;
+    }
     const StreamCmplCtx = struct {
         fd: i32,
         sse_buf: []u8,
@@ -1368,41 +1380,125 @@ fn handle_text_completions(
         created: i64,
         req_model: []const u8,
         parser: *InklingStreamParser,
+        stops: *const StopList,
+        emitted_len: usize = 0,
+        hit_stop: bool = false,
         conn_ok: bool = true,
         fn on_token(ctx_ptr: *anyopaque, tid: i32) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
             if (tid == self.parser.tokenizer.id_eos) return false;
             const d = self.parser.feed(tid);
             if (d.content.len > 0) {
-                var bw = tiger.ByteWriter.init(self.sse_buf);
-                const ok = bw.try_append_slice("data: {\"id\":") and
-                    bw.try_append_json_escaped(self.req_id) and
-                    bw.try_append_fmt(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{self.created}) and
-                    bw.try_append_json_escaped(self.req_model) and
-                    bw.try_append_slice(",\"choices\":[{\"index\":0,\"text\":") and
-                    bw.try_append_json_escaped(d.content) and
-                    bw.try_append_slice(",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
-                if (!ok or !send_all(self.fd, bw.slice())) {
-                    self.conn_ok = false;
-                    return false;
+                if (self.stops.count > 0) {
+                    const full = self.parser.content_writer.slice();
+                    if (self.stops.find_first(full)) |idx| {
+                        if (idx > self.emitted_len) {
+                            if (!send_text_sse_chunk(self.fd, self.sse_buf, self.req_id, self.created, self.req_model, full[self.emitted_len..idx], null)) {
+                                self.conn_ok = false;
+                            }
+                        }
+                        self.emitted_len = idx;
+                        self.hit_stop = true;
+                        return false;
+                    }
+                    const hold: usize = if (self.stops.max_len > 1) self.stops.max_len - 1 else 0;
+                    if (full.len > self.emitted_len + hold) {
+                        const cand_end = full.len - hold;
+                        const valid_n = valid_utf8_prefix_len(full[self.emitted_len..cand_end]);
+                        if (valid_n > 0) {
+                            const send_end = self.emitted_len + valid_n;
+                            if (!send_text_sse_chunk(self.fd, self.sse_buf, self.req_id, self.created, self.req_model, full[self.emitted_len..send_end], null)) {
+                                self.conn_ok = false;
+                                return false;
+                            }
+                            self.emitted_len = send_end;
+                        }
+                    }
+                } else {
+                    if (!send_text_sse_chunk(self.fd, self.sse_buf, self.req_id, self.created, self.req_model, d.content, null)) {
+                        self.conn_ok = false;
+                        return false;
+                    }
+                    self.emitted_len = self.parser.content_writer.length;
                 }
             }
             return true;
         }
     };
-    var scctx: StreamCmplCtx = .{ .fd = fd, .sse_buf = buffers.sse_buf, .req_id = req_id, .created = created, .req_model = req_model, .parser = &parser };
+    var scctx: StreamCmplCtx = .{
+        .fd = fd,
+        .sse_buf = buffers.sse_buf,
+        .req_id = req_id,
+        .created = created,
+        .req_model = req_model,
+        .parser = &parser,
+        .stops = &stops,
+    };
     const stats = engine.generate(buffers.prompt_tokens[0..prompt_len], gen_limit, @intCast(req_mtp), &.{}, StreamCmplCtx.on_token, @ptrCast(&scctx));
     if (!scctx.conn_ok) return;
-    var bw = tiger.ByteWriter.init(buffers.sse_buf);
-    const ok = bw.try_append_slice("data: {\"id\":") and
+    if (stops.count > 0 and !scctx.hit_stop and scctx.emitted_len < parser.content_writer.length) {
+        const rem = parser.content_writer.slice()[scctx.emitted_len..];
+        if (!send_text_sse_chunk(fd, buffers.sse_buf, req_id, created, req_model, rem, null)) return;
+    }
+    const finish_reason: []const u8 = if (scctx.hit_stop or stats.last_token_id == constants.eos_token_id) "stop" else "length";
+    _ = send_text_sse_chunk(fd, buffers.sse_buf, req_id, created, req_model, "", finish_reason);
+    _ = send_all(fd, "data: [DONE]\n\n");
+}
+
+fn send_text_sse_chunk_single(
+    fd: i32,
+    sse_buf: []u8,
+    req_id: []const u8,
+    created: i64,
+    req_model: []const u8,
+    text: []const u8,
+    finish_reason: ?[]const u8,
+) bool {
+    var bw = tiger.ByteWriter.init(sse_buf);
+    var ok = bw.try_append_slice("data: {\"id\":") and
         bw.try_append_json_escaped(req_id) and
         bw.try_append_fmt(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created}) and
         bw.try_append_json_escaped(req_model) and
-        bw.try_append_slice(",\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":") and
-        bw.try_append_json_escaped(if (stats.last_token_id == constants.eos_token_id) "stop" else "length") and
-        bw.try_append_slice("}]}\n\n");
-    if (ok) _ = send_all(fd, bw.slice());
-    _ = send_all(fd, "data: [DONE]\n\n");
+        bw.try_append_slice(",\"choices\":[{\"index\":0,\"text\":") and
+        bw.try_append_json_escaped(text) and
+        bw.try_append_slice(",\"logprobs\":null,\"finish_reason\":");
+    if (ok) {
+        if (finish_reason) |fr| {
+            ok = bw.try_append_json_escaped(fr);
+        } else {
+            ok = bw.try_append_slice("null");
+        }
+    }
+    if (ok) ok = bw.try_append_slice("}]}\n\n");
+    if (!ok) return false;
+    return send_all(fd, bw.slice());
+}
+
+fn send_text_sse_chunk(
+    fd: i32,
+    sse_buf: []u8,
+    req_id: []const u8,
+    created: i64,
+    req_model: []const u8,
+    text: []const u8,
+    finish_reason: ?[]const u8,
+) bool {
+    if (text.len <= 8192) {
+        return send_text_sse_chunk_single(fd, sse_buf, req_id, created, req_model, text, finish_reason);
+    }
+    var off: usize = 0;
+    while (off < text.len) {
+        const take_max = @min(text.len - off, 8192);
+        const raw = text[off .. off + take_max];
+        const valid_n = if (off + take_max < text.len) valid_utf8_prefix_len(raw) else raw.len;
+        const step = if (valid_n > 0) valid_n else raw.len;
+        const is_last = (off + step == text.len);
+        if (!send_text_sse_chunk_single(fd, sse_buf, req_id, created, req_model, text[off .. off + step], if (is_last) finish_reason else null)) {
+            return false;
+        }
+        off += step;
+    }
+    return true;
 }
 
 const DeltaKind = enum { role, content, reasoning, empty };
@@ -2274,7 +2370,7 @@ pub fn parse_stop_field(data: []const u8, pos: *usize, stops: *StopList) void {
     tokenizer_mod.skip_ws(data, pos);
     var tmp: [stop_sequence_max_bytes]u8 = undefined;
     if (pos.* < data.len and data[pos.*] == '"') {
-        if (tokenizer_mod.parse_json_string(data, pos, &tmp)) |s| stops.add(s);
+        if (tokenizer_mod.parse_json_string(data, pos, &tmp)) |s| stops.add(s) else tokenizer_mod.skip_json_value(data, pos);
     } else if (pos.* < data.len and data[pos.*] == '[') {
         pos.* += 1;
         var iter: u32 = 0;
@@ -2286,7 +2382,7 @@ pub fn parse_stop_field(data: []const u8, pos: *usize, stops: *StopList) void {
                 break;
             }
             if (data[pos.*] == '"') {
-                if (tokenizer_mod.parse_json_string(data, pos, &tmp)) |s| stops.add(s);
+                if (tokenizer_mod.parse_json_string(data, pos, &tmp)) |s| stops.add(s) else tokenizer_mod.skip_json_value(data, pos);
             } else {
                 tokenizer_mod.skip_json_value(data, pos);
             }

@@ -1183,7 +1183,8 @@ __global__ void lm_head_stage2_argmax_kernel(
     const SampleConfig* __restrict__ sample_cfg,
     const int32_t* __restrict__ d_pos,
     int V,
-    int B) {
+    int B,
+    int pos_offset) {
     pdl_wait();
     pdl_trigger();
     int b = blockIdx.x;
@@ -1241,7 +1242,7 @@ __global__ void lm_head_stage2_argmax_kernel(
     const float top_p = sample_cfg->top_p;
     const int32_t top_k = sample_cfg->top_k;
     const uint64_t seed = sample_cfg->seed;
-    const int32_t pos = d_pos ? (*d_pos + b) : b;
+    const int32_t pos = (d_pos ? *d_pos : 0) + pos_offset + b;
     const float* logits = out_logits + (size_t)b * V;
 
     constexpr float HIST_RANGE = 20.0f;
@@ -2309,7 +2310,7 @@ template <int B_CONST>
 static void dispatch_lm_head(
     const LinearWeight& u, const float* x, int32_t* out_toks, float* out_logits,
     float* s_val, int32_t* s_idx, const SampleConfig* sample_cfg, const int32_t* d_pos,
-    cudaStream_t stream) {
+    cudaStream_t stream, int pos_offset = 0) {
     if (u.kind == WeightKind::NVFP4) {
         if constexpr (B_CONST >= 2) {
             launch_pdl(lm_head_nvfp4_mma_stage1_kernel<B_CONST>, dim3(LM_HEAD_BLOCKS), 192, stream,
@@ -2328,7 +2329,7 @@ static void dispatch_lm_head(
             u.data, nullptr, nullptr, 1.0f, x, out_logits, s_val, s_idx, sample_cfg, u.rows);
     }
     launch_pdl(lm_head_stage2_argmax_kernel, dim3(B_CONST), 256, stream,
-        s_val, s_idx, out_logits, out_toks, sample_cfg, d_pos, u.rows, B_CONST);
+        s_val, s_idx, out_logits, out_toks, sample_cfg, d_pos, u.rows, B_CONST, pos_offset);
 }
 
 void launch_lm_head_argmax(
@@ -2348,7 +2349,7 @@ void launch_lm_head_argmax(
             for (int i = 0; i < B; ++i) {
                 dispatch_lm_head<1>(unembed, x + (size_t)i * HIDDEN, out_tokens + i,
                     out_logits ? out_logits + (size_t)i * unembed.rows : nullptr,
-                    scratch_vals, scratch_idxs, sample_cfg, d_pos, stream);
+                    scratch_vals, scratch_idxs, sample_cfg, d_pos, stream, i);
             }
             break;
     }

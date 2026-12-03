@@ -872,9 +872,12 @@ static void dispatch_wgemm_tm(
     constexpr int NTILES_N = NE / WG_TN;
     using C = WgCfg<FMT, K, TM>;
     constexpr int SMEM = C::SMEM;
-    static const cudaError_t attr = cudaFuncSetAttribute(
-        p_wgemm_kernel<FMT, MODE, K, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    (void)attr;
+    static bool attr_set = false;
+    if (!attr_set) {
+        CUDA_CHECK(cudaFuncSetAttribute(
+            p_wgemm_kernel<FMT, MODE, K, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+        attr_set = true;
+    }
     const float* factors = (FMT == 0) ? eb.expert_scale : nullptr;
     PrefillStage& st = g_stage;
     const size_t pc = (size_t)NE * C::CODE_ROW, ps = (size_t)NE * C::SCALE_ROW;
@@ -1636,6 +1639,7 @@ static int g_prefill_tm32_max = -1;
 static int prefill_tm32_max_or(int fallback) {
     const char* v = getenv("SQUID_PREFILL_TM32_MAX");
     const int n = v ? atoi(v) : fallback;
+    if (n < 0) return 0;
     return n < 512 ? n : 512; // the grids cover 256 tiles: B <= 512 with 32 rows, B <= 2048 with 128
 }
 
@@ -1670,6 +1674,7 @@ size_t prefill_stage_init() {
     size_t want = (size_t)stage_mb << 20;
     const char* mb = getenv("SQUID_PREFILL_STAGE_MIN_B");
     g_stage.min_b = mb ? atoi(mb) : 0;
+    if (g_stage.min_b < 0) g_stage.min_b = 0;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&g_stage.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
         (void)cudaGetLastError();

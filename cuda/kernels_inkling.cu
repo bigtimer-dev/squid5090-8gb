@@ -1103,7 +1103,7 @@ attn_merge_sink_gate_kernel(
 }
 
 // Legacy inline kernel kept for fallback when split_buf == nullptr
-template <int KV_FMT>
+template <int KV_FMT, bool WHT_INV = false>
 __global__ void __launch_bounds__(256)
 relative_attention_gated_inline_kernel(
     const float* __restrict__ qrgs,
@@ -1194,12 +1194,13 @@ relative_attention_gated_inline_kernel(
     sm_acc[warp][d_off + 3] = acc3;
     __syncthreads();
 
+    float out_v = 0.0f;
     if (tid < HEAD_DIM) {
         float g_m = sm_m[0];
         #pragma unroll
         for (int w = 1; w < 8; ++w) g_m = fmaxf(g_m, sm_m[w]);
 
-        int base_hb = (h * MAX_VERIFY_B + b) * KV_SPLIT_K;
+        int base_hb = (h * MAX_VERIFY_B + b) * KV_TOTAL_SPLITS;
         const float* s_m_in = split_buf + SPLIT_M_OFF;
         const float* s_d_in = split_buf + SPLIT_D_OFF;
         const float* s_o_in = split_buf + SPLIT_O_OFF;
@@ -1230,7 +1231,36 @@ relative_attention_gated_inline_kernel(
                 }
             }
         }
-        float val = (g_o / g_d) * fast_sigmoid(gate_p[tid]);
+        out_v = g_o / g_d;
+    }
+    if constexpr (WHT_INV) {
+        // 128-point inverse RWHT across tid < 128 with all 256 threads participating in barriers.
+        __syncthreads();
+        float* wht_sm = sm_acc[0];
+        if (tid < HEAD_DIM) {
+            #pragma unroll
+            for (int mask = 1; mask < 32; mask <<= 1) {
+                float other = __shfl_xor_sync(0xffffffffu, out_v, mask);
+                out_v = (lane & mask) ? (other - out_v) : (out_v + other);
+            }
+            wht_sm[tid] = out_v;
+        }
+        __syncthreads();
+        if (tid < HEAD_DIM) {
+            float p32 = wht_sm[tid ^ 32];
+            out_v = (tid & 32) ? (p32 - out_v) : (out_v + p32);
+        }
+        __syncthreads();
+        if (tid < HEAD_DIM) wht_sm[tid] = out_v;
+        __syncthreads();
+        if (tid < HEAD_DIM) {
+            float p64 = wht_sm[tid ^ 64];
+            out_v = (tid & 64) ? (p64 - out_v) : (out_v + p64);
+            out_v = out_v * INV_SQRT_HEAD_DIM * wht_sign_128(tid);
+        }
+    }
+    if (tid < HEAD_DIM) {
+        float val = out_v * fast_sigmoid(gate_p[tid]);
         size_t oidx = (size_t)b * Q_DIM + h * HEAD_DIM + tid;
         if (out_gated) out_gated[oidx] = val;
         if (out_gated_h) out_gated_h[oidx] = __float2half(val);
@@ -3283,7 +3313,7 @@ static void dispatch_relative_attention_fmt(
         }
         return;
     }
-    relative_attention_gated_inline_kernel<KV_FMT><<<dim3(NUM_HEADS, B), 256, 0, stream>>>(
+    relative_attention_gated_inline_kernel<KV_FMT, WHT_INV><<<dim3(NUM_HEADS, B), 256, 0, stream>>>(
         qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos);
 }
 

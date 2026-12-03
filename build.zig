@@ -30,6 +30,11 @@ pub fn build(b: *std.Build) void {
     const nvcc_bin = b.fmt("{s}/bin/nvcc", .{cuda_path});
     const cuda_lib = b.fmt("{s}/lib64", .{cuda_path});
     const gencode = b.fmt("arch=compute_{s},code=sm_{s}", .{ cuda_arch, cuda_arch });
+    var sm_digits_end: usize = 0;
+    while (sm_digits_end < cuda_arch.len and cuda_arch[sm_digits_end] >= '0' and cuda_arch[sm_digits_end] <= '9') {
+        sm_digits_end += 1;
+    }
+    const cuda_sm_def = b.fmt("-DSQUID_CUDA_SM={s}", .{if (sm_digits_end > 0) cuda_arch[0..sm_digits_end] else "0"});
 
     const root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -65,6 +70,7 @@ pub fn build(b: *std.Build) void {
             "-O3",
             "--use_fast_math",
             "-std=c++20",
+            cuda_sm_def,
             "-gencode",
             gencode,
             "--expt-relaxed-constexpr",

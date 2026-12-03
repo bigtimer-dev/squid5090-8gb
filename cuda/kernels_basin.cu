@@ -100,8 +100,8 @@ basin_seal_quest_from_q4_kernel(
     if (tid == 0) {
         float amin = fmaxf(fmaxf(sm_min[0], sm_min[1]), fmaxf(sm_min[2], sm_min[3]));
         float amax = fmaxf(fmaxf(sm_max[0], sm_max[1]), fmaxf(sm_max[2], sm_max[3]));
-        float smn = fmaxf(amin / 127.0f, 1e-8f);
-        float smx = fmaxf(amax / 127.0f, 1e-8f);
+        float smn = fmaxf(__fdiv_ru(amin, 127.0f), 1e-8f);
+        float smx = fmaxf(__fdiv_ru(amax, 127.0f), 1e-8f);
         // 1-ULP outward guard
         smn = nextafterf(smn, INFINITY);
         smx = nextafterf(smx, INFINITY);
@@ -115,8 +115,10 @@ basin_seal_quest_from_q4_kernel(
 
     float smn = s_min_sh;
     float smx = s_max_sh;
-    int qmin = max(-127, min(127, (int)floorf(kmin / smn)));
-    int qmax = max(-127, min(127, (int)ceilf(kmax / smx)));
+    // IEEE directed-rounding divisions (immune to --use_fast_math div.approx.f32)
+    // guarantee outward enclosure: qmin * smn <= kmin and qmax * smx >= kmax.
+    int qmin = max(-127, min(127, (int)floorf(__fdiv_rd(kmin, smn))));
+    int qmax = max(-127, min(127, (int)ceilf(__fdiv_ru(kmax, smx))));
     size_t oidx = ((size_t)h * M + blk) * HEAD_DIM + tid;
     idx_kmin[oidx] = static_cast<int8_t>(qmin);
     idx_kmax[oidx] = static_cast<int8_t>(qmax);
@@ -336,12 +338,12 @@ basin_select_evict_rebind_kernel(
                     lrs[c2g[b]] = step;
                     continue;
                 }
-                // Find an empty slot in [BASIN_SINK_BLKS .. W_BLKS)
+                // Find an empty slot in [BASIN_SINK_BLKS .. BASIN_SINK_BLKS + s_cnt)
                 int target_slot = -1;
-                if (g2c[b] < 0) {
+                if (b < BASIN_SINK_BLKS + s_cnt && g2c[b] < 0) {
                     target_slot = b;
                 } else {
-                    for (int s = BASIN_SINK_BLKS; s < W_BLKS; ++s) {
+                    for (int s = BASIN_SINK_BLKS; s < BASIN_SINK_BLKS + s_cnt; ++s) {
                         if (g2c[s] < 0) { target_slot = s; break; }
                     }
                 }
@@ -458,7 +460,7 @@ basin_select_evict_rebind_kernel(
     for (int i = tid; i < k_found; i += 256) {
         int b = s_top_blk[i];
         int slot = c2g[b];
-        if (slot >= BASIN_SINK_BLKS && slot < W_BLKS) {
+        if (slot >= BASIN_SINK_BLKS && slot < BASIN_SINK_BLKS + s_cnt) {
             int rel = slot - BASIN_SINK_BLKS;
             atomicOr(&s_prot[rel >> 5], 1u << (rel & 31));
             lrs[slot] = step;

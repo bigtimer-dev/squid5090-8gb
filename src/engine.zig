@@ -980,7 +980,7 @@ pub const Engine = struct {
         const rt_gib: f64 = @as(f64, @floatFromInt(self.arena.capacity_bytes)) / (1024.0 * 1024.0 * 1024.0);
         tiger.print_stdout(
             "[engine] Initialized max_ctx={d} | kv={s} | runtime VRAM={d:.2} GiB (1 arena, {d} slices) | graphs={s}\n",
-            .{ context_tokens_max, kv_format.name(), rt_gib, self.arena.allocation_count, if (use_graphs) "on" else "off" },
+            .{ context_tokens_max, self.kv_format.name(), rt_gib, self.arena.allocation_count, if (use_graphs) "on" else "off" },
         );
         self.reset();
         self.init_cpu_moe();
@@ -2000,6 +2000,9 @@ pub const Engine = struct {
         tiger.assert(self.stage_lent == 0);
         if (self.dcache_tail_pos.len == 0) return;
         const w = self.weights.?;
+        if (w.pinned_host_experts == null or w.host_expert_dev == null) return;
+        const host_base: [*]const u8 = @ptrCast(w.pinned_host_experts.?);
+        const dev_base: usize = @intFromPtr(w.host_expert_dev.?);
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
         const pa = std.heap.page_allocator;
         const buf = pa.alloc(u8, @intCast(self.dcache_esz[0])) catch unreachable;
@@ -2018,7 +2021,12 @@ pub const Engine = struct {
             }
             const lw = &w.layers[id >> 8];
             const e: usize = id & 0xff;
-            const srcs = [4][*]const u8{ @ptrCast(lw.w13.data.?), @ptrCast(lw.w13.scales.?), @ptrCast(lw.w2.data.?), @ptrCast(lw.w2.scales.?) };
+            const srcs = [4][*]const u8{
+                host_base + (@intFromPtr(lw.w13.data.?) - dev_base),
+                host_base + (@intFromPtr(lw.w13.scales.?) - dev_base),
+                host_base + (@intFromPtr(lw.w2.data.?) - dev_base),
+                host_base + (@intFromPtr(lw.w2.scales.?) - dev_base),
+            };
             for (0..4) |k| {
                 const sz: usize = @intCast(self.dcache_esz[k]);
                 tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h(@ptrCast(buf.ptr), @ptrCast(self.dcache_slot_ptr(k, c)), sz));
@@ -2121,8 +2129,7 @@ pub const Engine = struct {
     fn init_cpu_moe(self: *Engine) void {
         const w = self.weights.?;
         if (w.host_expert_banks == 0 or w.pinned_host_experts == null) return;
-        const env = tiger.getenv("SQUID_CPU_MOE") orelse return;
-        if (env[0] != '1') return;
+        if (!tiger.env_flag_enabled("SQUID_CPU_MOE")) return;
         if (cuda.cpu_moe_available() == 0) {
             tiger.print_stdout("[cpu-moe] needs AVX-512 F/BW/DQ/VBMI; CPU expert path off\n", .{});
             return;
@@ -2414,6 +2421,9 @@ pub const Engine = struct {
         if (self.h_num_accepted) |p| tiger.assert_cuda(cuda.squid_cuda_free_host(@ptrCast(p)));
         if (self.h_chosen_width) |p| tiger.assert_cuda(cuda.squid_cuda_free_host(@ptrCast(p)));
         if (self.h_lookup_drafts) |p| tiger.assert_cuda(cuda.squid_cuda_free_host(@ptrCast(p)));
+        if (self.score_force.len > 0) tiger.free_host_slice(i32, self.score_force);
+        if (self.score_rec.len > 0) tiger.free_host_slice(f32, self.score_rec);
+        if (self.score_logits.len > 0) tiger.free_host_slice(f32, self.score_logits);
         self.deinit_prefix_cache();
         if (self.basin_host_base_h) |p| tiger.assert_cuda(cuda.squid_cuda_free_host(p));
         if (self.basin_join_ev) |e| tiger.assert_cuda(cuda.squid_cuda_event_destroy(e));
@@ -3329,9 +3339,10 @@ pub const Engine = struct {
         } else {
             self.reset();
         }
+        var side_wrote_kv: bool = false;
         defer if (shield_tokens > 0) {
             const side_end: u32 = @as(u32, @intCast(self.current_position)) + 16 + constants.mtp_block_size_max;
-            if (self.prefix_cache.session_len > shield_tokens and side_end > shield_tokens) {
+            if (side_wrote_kv and self.prefix_cache.session_len > shield_tokens and side_end > shield_tokens) {
                 // The side reply overwrote session KV beyond the shield: the cached session is no longer valid.
                 self.prefix_cache.session_len = 0;
                 self.prefix_cache.active_store_id = 0;
@@ -3354,13 +3365,15 @@ pub const Engine = struct {
             const t_img = tiger.clock_monotonic_ns();
             const before = self.vision.?.encodes;
             if (!self.prepare_images(start_pos)) {
-                // Nothing of this prompt was written yet, but the cache matching may have moved the state: drop it.
-                self.prefix_cache.session_len = 0;
-                self.prefix_cache.active_store_id = 0;
-                self.prefix_cache.last_persisted_len = 0;
-                self.session_image_count = 0;
-                for (&self.prefix_cache.checkpoints) |*ckpt| ckpt.valid = false;
-                self.prefix_cache.gpu_live_at_pos = -1;
+                if (shield_tokens == 0) {
+                    // Nothing of this prompt was written yet, but cache matching may have moved the state: drop it.
+                    self.prefix_cache.session_len = 0;
+                    self.prefix_cache.active_store_id = 0;
+                    self.prefix_cache.last_persisted_len = 0;
+                    self.session_image_count = 0;
+                    for (&self.prefix_cache.checkpoints) |*ckpt| ckpt.valid = false;
+                    self.prefix_cache.gpu_live_at_pos = -1;
+                }
                 self.reset();
                 stats.image_error = true;
                 return stats;
@@ -3370,6 +3383,7 @@ pub const Engine = struct {
         }
 
         // --- PREFILL (ONLY prompt[start_pos .. prompt_len]) ---
+        side_wrote_kv = true;
         const rem_tokens: u32 = prompt_len - start_pos;
         if (self.use_graphs and rem_tokens > constants.mtp_block_size_max) {
             self.ensure_prefill_b8_graph(use_mtp);
@@ -3490,7 +3504,7 @@ pub const Engine = struct {
             self.ensure_decode_bank();
             self.dcache_lazy_armed = false;
             if (spec_room_ok) {
-                self.dbank_use = self.dbank_layer >= 0 or self.dcache_n > 0;
+                self.dbank_use = true;
                 if (spec_cpu_adapt) self.ensure_adaptive_graphs() else self.ensure_spec_graph(num_drafts);
                 self.dbank_use = false;
             }
@@ -3583,7 +3597,7 @@ pub const Engine = struct {
                 } else if (self.use_graphs) {
                     tiger.assert_cuda(cuda.squid_cuda_graph_launch(self.spec_graph_exec[num_drafts].?, self.stream));
                 } else {
-                    self.dbank_use = self.dbank_layer >= 0 or self.dcache_n > 0;
+                    self.dbank_use = true;
                     cuda.squid_launch_dspark_draft(w.embed.?, w.embed_norm.?, &w.dspark, self.d_anchor, self.d_pos, @intCast(num_drafts), &self.ds_k_cache, &self.ds_v_cache, &ds_ks_const, &ds_vs_const, &self.ds_kv_cap, self.ds_ring_sink, @intFromEnum(self.kv_format), self.split_buf, self.ds_f_ring.?, self.ds_ws, self.d_drafts, null, self.stream);
                     cuda.squid_launch_assemble_verify_tokens(self.d_anchor, self.d_drafts, self.d_tokens, @intCast(num_drafts), self.stream);
                     self.record_target_forward(batch, true, true);
@@ -4893,9 +4907,9 @@ pub const Engine = struct {
             self.ensure_decode_bank();
             self.ensure_b1_graph();
         } else if (self.cpu_moe_layers != 0) {
-            // Spec on the CPU + GPU expert path: the verify pass uses the decode bank / cache like B = 1 decode.
+            // Spec on the CPU + GPU expert path: the verify pass uses CPU MoE (and decode bank/cache if active).
             self.ensure_decode_bank();
-            self.dbank_use = self.dbank_layer >= 0 or self.dcache_n > 0;
+            self.dbank_use = true;
             self.ensure_spec_graph(num_drafts);
             self.dbank_use = false;
         } else self.ensure_spec_graph(num_drafts);
@@ -4917,7 +4931,7 @@ pub const Engine = struct {
                 self.dbank_use = false;
                 cuda.squid_launch_inc_pos_and_copy_tok(self.d_pos, &self.d_tokens[0], &self.d_next_tokens[0], self.stream);
             } else {
-                self.dbank_use = self.cpu_moe_layers != 0 and (self.dbank_layer >= 0 or self.dcache_n > 0);
+                self.dbank_use = self.cpu_moe_layers != 0;
                 cuda.squid_launch_dspark_draft(w.embed.?, w.embed_norm.?, &w.dspark, self.d_anchor, self.d_pos, @intCast(num_drafts), &self.ds_k_cache, &self.ds_v_cache, &ds_ks_const, &ds_vs_const, &self.ds_kv_cap, self.ds_ring_sink, @intFromEnum(self.kv_format), self.split_buf, self.ds_f_ring.?, self.ds_ws, self.d_drafts, null, self.stream);
                 cuda.squid_launch_assemble_verify_tokens(self.d_anchor, self.d_drafts, self.d_tokens, @intCast(num_drafts), self.stream);
                 self.record_target_forward(batch, true, true);
@@ -4948,7 +4962,7 @@ pub const Engine = struct {
                 self.dbank_use = false;
                 cuda.squid_launch_inc_pos_and_copy_tok(self.d_pos, &self.d_tokens[0], &self.d_next_tokens[0], self.stream);
             } else {
-                self.dbank_use = self.cpu_moe_layers != 0 and (self.dbank_layer >= 0 or self.dcache_n > 0);
+                self.dbank_use = self.cpu_moe_layers != 0;
                 cuda.squid_launch_dspark_draft(w.embed.?, w.embed_norm.?, &w.dspark, self.d_anchor, self.d_pos, @intCast(num_drafts), &self.ds_k_cache, &self.ds_v_cache, &ds_ks_const, &ds_vs_const, &self.ds_kv_cap, self.ds_ring_sink, @intFromEnum(self.kv_format), self.split_buf, self.ds_f_ring.?, self.ds_ws, self.d_drafts, null, self.stream);
                 cuda.squid_launch_assemble_verify_tokens(self.d_anchor, self.d_drafts, self.d_tokens, @intCast(num_drafts), self.stream);
                 self.record_target_forward(batch, true, true);
