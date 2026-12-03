@@ -218,6 +218,8 @@ pub const ModelWeights = struct {
 
         // --- PASS 0: Decide which expert banks fit in VRAM (rest -> zero-copy pinned host RAM) ---
         const stage_bytes: u64 = @as(u64, constants.vocab_unpadded_count) * constants.hidden_dim * 2;
+        const fold_stage_bytes: u64 = if (has_mtp) @as(u64, draft_vocab_count) * constants.mtp_markov_rank * 2 else 0;
+        const peak_load_scratch_bytes: u64 = stage_bytes + fold_stage_bytes;
         const all_host_mask: u64 = (@as(u64, 1) << @intCast(2 * constants.layer_count)) - 1;
         const base_vram_bytes: u64 = compute_total_vram_bytes(
             quant_mode,
@@ -232,7 +234,7 @@ pub const ModelWeights = struct {
             all_host_mask,
             has_uncensor,
         );
-        self.host_expert_banks = plan_host_expert_banks(quant_mode, base_vram_bytes, @max(runtime_reserve_bytes, stage_bytes), runtime_reserve_bytes == 0);
+        self.host_expert_banks = plan_host_expert_banks(quant_mode, base_vram_bytes, @max(runtime_reserve_bytes, peak_load_scratch_bytes), runtime_reserve_bytes == 0);
 
         // --- PASS 1: Compute Exact 256-Byte-Aligned VRAM Arena Capacity ---
         const total_vram_bytes: u64 = compute_total_vram_bytes(
@@ -1214,7 +1216,7 @@ fn plan_host_expert_banks(quant_mode: constants.QuantMode, base_vram_bytes: u64,
     tiger.assert(n == constants.layer_count);
     // When CPU MoE is enabled, a layer must have BOTH w13 and w2 on the host to run on the CPU/decode-cache;
     // placing only w2 in VRAM strands w13 on direct PCIe reads (3x/token for loop layers!). Place whole layers only.
-    const whole_layers: bool = if (tiger.getenv("SQUID_CPU_MOE")) |v| v[0] != '0' else false;
+    const whole_layers: bool = tiger.env_flag_enabled("SQUID_CPU_MOE");
     for (order) |layer| {
         if (whole_layers) {
             const b0 = expert_bank_movable_bytes(quant_mode, layer, 0);

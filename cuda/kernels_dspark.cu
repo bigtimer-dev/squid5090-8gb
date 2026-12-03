@@ -60,6 +60,18 @@ __global__ void dspark_mix_kernel(
     }
 }
 
+// IEEE double-precision NeoX RoPE angle + cos/sin immune to --use_fast_math
+// (under --use_fast_math, single-precision powf/cosf/sinf use SFU approximations
+// that lose phase accuracy at positions 64K..1M).
+__device__ __forceinline__ void dspark_rope_cos_sin(int pos, int i, float& c, float& s) {
+    const double freq = pow(double(MTP_ROPE_THETA), -double(2 * i) / double(HEAD_DIM));
+    const double ang = double(pos) * freq;
+    double ds, dc;
+    sincos(ang, &ds, &dc);
+    c = static_cast<float>(dc);
+    s = static_cast<float>(ds);
+}
+
 // NeoX RoPE (theta = 1e6) + per-head RMSNorm -> store ctx K & V into draft KV cache (BF16/FP8/Q4!)
 // Input kv [B, 2*KV_DIM] (K at 0..1023, V at 1024..2047)
 template <int KV_FMT>
@@ -106,9 +118,8 @@ __global__ void dspark_store_ctx_kv_kernel(
 
     // NeoX RoPE: pair (i, i + 64) for i in 0..63
     if (tid < 64) {
-        float freq = 1.0f / powf(MTP_ROPE_THETA, float(2 * tid) / float(HEAD_DIM));
-        float ang = float(pos) * freq;
-        float c = cosf(ang), s = sinf(ang);
+        float c, s;
+        dspark_rope_cos_sin(pos, tid, c, s);
         float x0 = kn[tid], x1 = kn[tid + 64];
         kn[tid]      = x0 * c - x1 * s;
         kn[tid + 64] = x0 * s + x1 * c;
@@ -189,9 +200,8 @@ __global__ void dspark_block_qk_rope_kernel(
     __syncthreads();
 
     if (tid < 64) {
-        float freq = 1.0f / powf(MTP_ROPE_THETA, float(2 * tid) / float(HEAD_DIM));
-        float ang = float(pos) * freq;
-        float c = cosf(ang), s = sinf(ang);
+        float c, s;
+        dspark_rope_cos_sin(pos, tid, c, s);
         float x0 = vn[tid], x1 = vn[tid + 64];
         vec[tid]      = x0 * c - x1 * s;
         vec[tid + 64] = x0 * s + x1 * c;

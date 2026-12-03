@@ -357,6 +357,23 @@ pub const ByteWriter = struct {
     }
 };
 
+pub fn env_flag_enabled(name: [*:0]const u8) bool {
+    const raw = getenv(name) orelse return false;
+    const s = std.mem.span(raw);
+    if (s.len == 0) return false;
+    if (std.mem.eql(u8, s, "0") or
+        std.ascii.eqlIgnoreCase(s, "false") or
+        std.ascii.eqlIgnoreCase(s, "no") or
+        std.ascii.eqlIgnoreCase(s, "off"))
+    {
+        return false;
+    }
+    return std.mem.eql(u8, s, "1") or
+        std.ascii.eqlIgnoreCase(s, "true") or
+        std.ascii.eqlIgnoreCase(s, "yes") or
+        std.ascii.eqlIgnoreCase(s, "on");
+}
+
 pub fn write_fd_all(fd: i32, bytes: []const u8) void {
     _ = write_fd_exact(fd, bytes);
 }
@@ -393,14 +410,16 @@ pub fn read_fd_exact(fd: i32, bytes: []u8) bool {
 
 pub fn print_stdout(comptime fmt: []const u8, args: anytype) void {
     var stack_buffer: [8192]u8 = undefined;
-    const text = std.fmt.bufPrint(&stack_buffer, fmt, args) catch stack_buffer[0..];
-    write_fd_all(1, text);
+    var w = std.Io.Writer.fixed(&stack_buffer);
+    w.print(fmt, args) catch {};
+    write_fd_all(1, w.buffered());
 }
 
 pub fn print_stderr(comptime fmt: []const u8, args: anytype) void {
     var stack_buffer: [4096]u8 = undefined;
-    const text = std.fmt.bufPrint(&stack_buffer, fmt, args) catch stack_buffer[0..];
-    write_fd_all(2, text);
+    var w = std.Io.Writer.fixed(&stack_buffer);
+    w.print(fmt, args) catch {};
+    write_fd_all(2, w.buffered());
 }
 
 fn log_error_i32(prefix: []const u8, value: i32) void {

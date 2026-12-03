@@ -380,8 +380,11 @@ AVX512_I16_TARGET static inline void rows2_dot_i16(
             pf_line(pfc + 64 * q + 64);
             if (32 * q <= K / 8) pf_line(pfs + 32 * q);
         }
-        const __m512i sb0 = _mm512_castsi128_si512(_mm_loadl_epi64((const __m128i*)(s0 + 4 * q)));
-        const __m512i sb1 = _mm512_castsi128_si512(_mm_loadl_epi64((const __m128i*)(s1 + 4 * q)));
+        uint64_t s0w, s1w;
+        memcpy(&s0w, s0 + 4 * q, 8);
+        memcpy(&s1w, s1 + 4 * q, 8);
+        const __m512i sb0 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s0w & 0x7f7f7f7f7f7f7f7full)));
+        const __m512i sb1 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s1w & 0x7f7f7f7f7f7f7f7full)));
 #define GROUP16(QQ, SIDX)                                                                                          \
     {                                                                                                              \
         const __m512i xe = _mm512_loadu_si512((const void*)(xq->q16 + 64 * (QQ)));                                 \
@@ -426,8 +429,11 @@ AVX512_I16_TARGET static inline void rows2_dot_i16x2(
             pf_line(pfc + 64 * q + 64);
             if (32 * q <= K / 8) pf_line(pfs + 32 * q);
         }
-        const __m512i sb0 = _mm512_castsi128_si512(_mm_loadl_epi64((const __m128i*)(s0 + 4 * q)));
-        const __m512i sb1 = _mm512_castsi128_si512(_mm_loadl_epi64((const __m128i*)(s1 + 4 * q)));
+        uint64_t s0w, s1w;
+        memcpy(&s0w, s0 + 4 * q, 8);
+        memcpy(&s1w, s1 + 4 * q, 8);
+        const __m512i sb0 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s0w & 0x7f7f7f7f7f7f7f7full)));
+        const __m512i sb1 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s1w & 0x7f7f7f7f7f7f7f7full)));
 #define GROUP16X2(QQ, SIDX)                                                                                        \
     {                                                                                                              \
         const __m512i xe = _mm512_loadu_si512((const void*)(xq->q16 + 64 * (QQ)));                                 \
@@ -476,8 +482,11 @@ AVX512_I16_TARGET __attribute__((always_inline)) static inline void rows2_dot_i1
     for (int j = 0; j < M; ++j) acc0[j] = acc1[j] = _mm512_setzero_ps();
     const int ng = K / 64;
     for (int q = 0; q < ng; q += 2) {
-        const __m512i sb0 = _mm512_castsi128_si512(_mm_loadl_epi64((const __m128i*)(s0 + 4 * q)));
-        const __m512i sb1 = _mm512_castsi128_si512(_mm_loadl_epi64((const __m128i*)(s1 + 4 * q)));
+        uint64_t s0w, s1w;
+        memcpy(&s0w, s0 + 4 * q, 8);
+        memcpy(&s1w, s1 + 4 * q, 8);
+        const __m512i sb0 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s0w & 0x7f7f7f7f7f7f7f7full)));
+        const __m512i sb1 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s1w & 0x7f7f7f7f7f7f7f7full)));
 #define GROUPM(QQ, SIDX)                                                                                           \
     {                                                                                                              \
         const __m512i cw0 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(c0 + 32 * (QQ))));            \
@@ -519,7 +528,9 @@ AVX512_I16_TARGET __attribute__((always_inline)) static inline void row1_dot_i16
     for (int j = 0; j < M; ++j) acc0[j] = _mm512_setzero_ps();
     const int ng = K / 64;
     for (int q = 0; q < ng; q += 2) {
-        const __m512i sb0 = _mm512_castsi128_si512(_mm_loadl_epi64((const __m128i*)(s0 + 4 * q)));
+        uint64_t s0w;
+        memcpy(&s0w, s0 + 4 * q, 8);
+        const __m512i sb0 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s0w & 0x7f7f7f7f7f7f7f7full)));
 #define GROUP1M(QQ, SIDX)                                                                                          \
     {                                                                                                              \
         const __m512i cw0 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(c0 + 32 * (QQ))));            \
@@ -900,13 +911,13 @@ static struct {
     VisitState vs;
     int n_threads;
     Worker workers[MAX_THREADS];
-    _Atomic uint32_t job_gen;      // bumped by the coordinator per phase (futex word for sleeping workers)
-    _Atomic uint32_t phase_done;   // threads finished in the current phase
-    _Atomic uint32_t sleepers;     // workers inside futex_wait
-    _Atomic uint32_t kick;         // futex word for the sleeping coordinator
-    _Atomic uint32_t coord_sleeping;
-    _Atomic uint64_t hot_until;    // CLOCK_MONOTONIC ns; spin until then
-    _Atomic int stop;
+    _Atomic uint32_t job_gen __attribute__((aligned(64)));      // bumped by the coordinator per phase (futex word for sleeping workers)
+    _Atomic uint32_t phase_done __attribute__((aligned(64)));   // threads finished in the current phase
+    _Atomic uint32_t sleepers __attribute__((aligned(64)));     // workers inside futex_wait
+    _Atomic uint32_t kick __attribute__((aligned(64)));         // futex word for the sleeping coordinator
+    _Atomic uint32_t coord_sleeping __attribute__((aligned(64)));
+    _Atomic uint64_t hot_until __attribute__((aligned(64)));    // CLOCK_MONOTONIC ns; spin until then
+    _Atomic int stop __attribute__((aligned(64)));              // 0 = running, 1 = stop coordinator, 2 = stop workers
     int phase;                     // 1 = up, 2 = down; published by the job_gen release
     uint64_t requests;
     uint64_t multi_requests;           // of them mode MULTI (spec verify)
@@ -961,20 +972,31 @@ static uint64_t g_ka_t0, g_ka_done, g_ka_total;
 static volatile uint64_t g_ka_sink;
 
 static void keepalive_init(void) {
+    if (g_ka_buf) {
+        free(g_ka_buf);
+        g_ka_buf = NULL;
+    }
+    g_ka_bytes = 0;
+    g_ka_pos = 0;
+    g_ka_t0 = 0;
+    g_ka_done = 0;
+    g_ka_total = 0;
     const char* v = getenv("SQUID_CPU_MOE_KEEPALIVE");
     g_ka_bpns = v ? atof(v) : 0.0;
-    if (!(g_ka_bpns > 0)) { g_ka_bpns = 0; return; }
+    if (!isfinite(g_ka_bpns) || !(g_ka_bpns > 0.0)) { g_ka_bpns = 0.0; return; }
     g_ka_bytes = 64u << 20;
     g_ka_buf = (uint8_t*)aligned_alloc(4096, g_ka_bytes);
-    if (!g_ka_buf) { g_ka_bpns = 0; return; }
+    if (!g_ka_buf) { g_ka_bpns = 0.0; g_ka_bytes = 0; return; }
     memset(g_ka_buf, 1, g_ka_bytes);
 }
 
 static inline void keepalive_reset(uint64_t t) { g_ka_t0 = t; g_ka_done = 0; }
 
 // One step of the keep-alive stream: read a 1 KB chunk (one load per 64 B line) if under the rate cap.
-static inline void keepalive_step(void) {
-    const double allowed = (double)(now_ns() - g_ka_t0) * g_ka_bpns;
+static inline void keepalive_step(uint64_t t_now) {
+    if (t_now <= g_ka_t0) { _mm_pause(); return; }
+    const double allowed = (double)(t_now - g_ka_t0) * g_ka_bpns;
+    if (!isfinite(allowed)) { _mm_pause(); return; }
     if ((double)g_ka_done + KA_BURST < allowed) g_ka_done = (uint64_t)allowed - KA_BURST;  // no catch-up bursts
     if ((double)g_ka_done >= allowed) { _mm_pause(); return; }
     const uint64_t* p = (const uint64_t*)(g_ka_buf + g_ka_pos);
@@ -1083,15 +1105,16 @@ static void* worker_main(void* arg) {
     uint32_t seen = w->init_seq;
     unsigned spins = 0;
     for (;;) {
+        if (atomic_load_explicit(&g.stop, memory_order_acquire) >= 2) break;
         const uint32_t gen = atomic_load_explicit(&g.job_gen, memory_order_acquire);
         if (gen != seen) {
             seen = gen;
+            if (atomic_load_explicit(&g.stop, memory_order_acquire) >= 2) break;
             do_phase_share(g.phase, w->idx, g.n_threads);
             atomic_fetch_add_explicit(&g.phase_done, 1, memory_order_acq_rel);
             spins = 0;
             continue;
         }
-        if (atomic_load_explicit(&g.stop, memory_order_relaxed)) break;
         if (++spins < (g_use_mwaitx ? 8u : 1024u)) {
             wait_change(&g.job_gen, seen);
             continue;
@@ -1099,7 +1122,7 @@ static void* worker_main(void* arg) {
         spins = 0;
         if (now_ns() < atomic_load(&g.hot_until)) continue;
         atomic_fetch_add(&g.sleepers, 1);
-        if (atomic_load(&g.job_gen) == seen && now_ns() >= atomic_load(&g.hot_until))
+        if (atomic_load(&g.job_gen) == seen && atomic_load(&g.stop) < 2 && now_ns() >= atomic_load(&g.hot_until))
             futex_wait_u32(&g.job_gen, seen, 100ull * 1000 * 1000);
         atomic_fetch_sub(&g.sleepers, 1);
     }
@@ -1118,17 +1141,19 @@ static void run_phase(int phase) {
     while (atomic_load_explicit(&g.phase_done, memory_order_acquire) < (uint32_t)g.n_threads) _mm_pause();
     if (g.thr_stats) {
         uint64_t smax = 0, emin = UINT64_MAX, emax = 0;
-        double esum = 0;
+        double esum = 0.0;
         for (int t = 0; t < g.n_threads; ++t) {
-            g.st_dur[phase - 1][t] += g.t_end[t] - g.t_start[t];
+            g.st_dur[phase - 1][t] += g.t_end[t] >= g.t_start[t] ? (g.t_end[t] - g.t_start[t]) : 0;
             if (g.t_start[t] > smax) smax = g.t_start[t];
             if (g.t_end[t] < emin) emin = g.t_end[t];
             if (g.t_end[t] > emax) emax = g.t_end[t];
-            esum += (double)g.t_end[t];
+            esum += g.t_end[t] >= g.phase_t0 ? (double)(g.t_end[t] - g.phase_t0) : 0.0;
         }
-        g.st_wake[phase - 1] += smax - g.phase_t0;
-        g.st_spread[phase - 1] += emax - emin;
-        g.st_lag[phase - 1] += (uint64_t)((double)emax - esum / g.n_threads);
+        const double emean = esum / g.n_threads;
+        const double emax_rel = emax >= g.phase_t0 ? (double)(emax - g.phase_t0) : 0.0;
+        g.st_wake[phase - 1] += smax > g.phase_t0 ? (smax - g.phase_t0) : 0;
+        g.st_spread[phase - 1] += emax >= emin ? (emax - emin) : 0;
+        g.st_lag[phase - 1] += emax_rel > emean ? (uint64_t)(emax_rel - emean) : 0;
     }
 }
 
@@ -1296,10 +1321,13 @@ static void* coordinator_main(void* arg) {
             cold_since = 0;
             continue;
         }
-        if (atomic_load_explicit(&g.stop, memory_order_relaxed)) break;
+        if (atomic_load_explicit(&g.stop, memory_order_acquire)) break;
         if (++spins < (g_use_mwaitx ? 8u : 256u)) {
-            if (g_ka_buf) keepalive_step();
-            else wait_change(&g.sh->req_seq, last);
+            const uint64_t t_now = g_ka_buf ? now_ns() : 0;
+            if (g_ka_buf && g_ka_t0 != 0 && t_now < atomic_load_explicit(&g.hot_until, memory_order_relaxed))
+                keepalive_step(t_now);
+            else
+                wait_change(&g.sh->req_seq, last);
             continue;
         }
         spins = 0;
@@ -1308,7 +1336,7 @@ static void* coordinator_main(void* arg) {
         if (!cold_since) cold_since = t;
         const uint32_t k = atomic_load(&g.kick);
         atomic_store(&g.coord_sleeping, 1);
-        if (*(volatile uint32_t*)&g.sh->req_seq == last && now_ns() >= atomic_load(&g.hot_until))
+        if (*(volatile uint32_t*)&g.sh->req_seq == last && !atomic_load(&g.stop) && now_ns() >= atomic_load(&g.hot_until))
             futex_wait_u32(&g.kick, k, (t - cold_since < 10ull * 1000 * 1000 * 1000) ? 1000ull * 1000 : 10ull * 1000 * 1000);
         atomic_store(&g.coord_sleeping, 0);
     }
@@ -1418,6 +1446,7 @@ void cpu_moe_set_expert(int layer, int e, const uint8_t* w13_codes, const uint8_
 
 // cpus: optional list of n_threads CPU ids to pin thread i to (NULL = thread i on CPU i; -1 entries = unpinned).
 int cpu_moe_start(CpuMoeShared* shared_host, int n_threads, const int* cpus) {
+    if (g.started) cpu_moe_stop();
     cpu_moe_available();
     if (n_threads < 1) n_threads = 1;
     if (n_threads > MAX_THREADS) n_threads = MAX_THREADS;
@@ -1466,11 +1495,25 @@ int cpu_moe_start(CpuMoeShared* shared_host, int n_threads, const int* cpus) {
         printf("\n");
         fflush(stdout);
     }
-    for (int i = 1; i < n_threads; ++i)
-        if (pthread_create(&g.workers[i].th, NULL, worker_main, &g.workers[i]) != 0) return -1;
-    if (pthread_create(&g.workers[0].th, NULL, coordinator_main, &g.workers[0]) != 0) return -1;
+    int created = 1;
+    for (; created < n_threads; ++created) {
+        if (pthread_create(&g.workers[created].th, NULL, worker_main, &g.workers[created]) != 0) goto fail;
+    }
+    if (pthread_create(&g.workers[0].th, NULL, coordinator_main, &g.workers[0]) != 0) goto fail;
     g.started = 1;
     return 0;
+
+fail:
+    atomic_store(&g.stop, 2);
+    atomic_fetch_add(&g.job_gen, 1);
+    futex_wake_u32(&g.job_gen, INT_MAX);
+    for (int i = 1; i < created; ++i) pthread_join(g.workers[i].th, NULL);
+    if (g_ka_buf) {
+        free(g_ka_buf);
+        g_ka_buf = NULL;
+    }
+    g.n_threads = 0;
+    return -1;
 }
 
 // Called by the engine before decode steps: spin for the next CPU_MOE_HOT_NS and wake any sleepers now, so the
@@ -1486,12 +1529,16 @@ void cpu_moe_kick(void) {
 
 void cpu_moe_stop(void) {
     if (!g.started) return;
+    // Two-stage shutdown: stop and join the coordinator first so no run_phase can be active
+    // when we bump job_gen to wake any workers sleeping in futex_wait.
     atomic_store(&g.stop, 1);
     atomic_fetch_add(&g.kick, 1);
     futex_wake_u32(&g.kick, 1);
-    atomic_fetch_add(&g.job_gen, 0);
+    pthread_join(g.workers[0].th, NULL);
+    atomic_store(&g.stop, 2);
+    atomic_fetch_add(&g.job_gen, 1);
     futex_wake_u32(&g.job_gen, INT_MAX);
-    for (int i = 0; i < g.n_threads; ++i) pthread_join(g.workers[i].th, NULL);
+    for (int i = 1; i < g.n_threads; ++i) pthread_join(g.workers[i].th, NULL);
     g.started = 0;
     if (g.requests) {
         const double n = (double)g.requests, kk = g.slots_done / n;  // mean slots per visit
@@ -1597,7 +1644,12 @@ void cpu_moe_reference(int layer, const uint16_t* x16, const int32_t* ids, const
         memset(y_out, 0, HIDDEN * sizeof(float));
         return;
     }
-    VisitState* vs = (VisitState*)aligned_alloc(64, sizeof(VisitState));
+    const size_t vs_sz = (sizeof(VisitState) + 63u) & ~(size_t)63u;
+    VisitState* vs = (VisitState*)aligned_alloc(64, vs_sz);
+    if (!vs) {
+        memset(y_out, 0, HIDDEN * sizeof(float));
+        return;
+    }
     vs->layer = layer;
     vs->k0 = 0;
     vs->ks = 0;

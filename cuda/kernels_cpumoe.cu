@@ -389,8 +389,12 @@ __global__ void __launch_bounds__(256) l2_prefetch_kernel(L2Ranges r, uint32_t* 
     // decode expert cache: gate = CPU slots of this visit. With 0 there is nothing to overlap with; with 1 the CPU
     // finishes about when the GPU's 7 cached slots do, so the prefetch would extend the visit.
     if (gate && *gate < 2) return;
+    // Note: L2::cache_hint is omitted on CUDA 13.1 (ptxas 13.1 bug) and pre-sm_80.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && \
+    !(defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ == 1)
     uint64_t pol = 0;
     if constexpr (MODE == 2) asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+#endif
     const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x, nth = gridDim.x * blockDim.x;
     uint32_t acc = 0;
     for (int k = 0; k < r.n; ++k) {
@@ -399,10 +403,13 @@ __global__ void __launch_bounds__(256) l2_prefetch_kernel(L2Ranges r, uint32_t* 
         #pragma unroll 4
         for (uint32_t i = tid; i < n16; i += nth) {
             uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && \
+    !(defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ == 1)
             if constexpr (MODE == 2)
                 asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                              : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(base + i), "l"(pol));
             else
+#endif
                 asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                              : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(base + i));
             acc ^= v.x;

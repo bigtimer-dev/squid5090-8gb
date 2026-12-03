@@ -39,8 +39,25 @@ __device__ __forceinline__ void pdl_trigger() {
 #endif
 }
 
+inline bool squid_pdl_supported() {
+#if defined(SQUID_CUDA_SM) && SQUID_CUDA_SM > 0 && SQUID_CUDA_SM < 90
+    return false;
+#else
+    int dev = 0, maj = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    return maj >= 9;
+#endif
+}
+
 template <class... KArgs, class... Args>
 inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, int block, cudaStream_t stream, Args&&... args) {
+    static const bool use_pdl = squid_pdl_supported();
+    if (!use_pdl) {
+        kernel<<<grid, dim3(block), 0, stream>>>(static_cast<KArgs>(args)...);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid;
     cfg.blockDim = dim3(block);
@@ -116,11 +133,22 @@ __device__ __forceinline__ void mma_m16n8k16_f32_bf16(
           "f"(c0), "f"(c1), "f"(c2), "f"(c3));
 }
 
-// Hardware Blackwell sm_120 PTX FP4 (e2m1x2) -> half2 conversion!
+// Hardware Blackwell PTX FP4 (e2m1x2) -> half2 conversion requires arch-accelerated
+// or family-specific targets (sm_100a/f, sm_120a/f, etc.), not base sm_100/sm_120.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || \
+     defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM101_ALL) || \
+     defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+#define SQUID_HAS_HW_E2M1_CVT 1
+#else
+#define SQUID_HAS_HW_E2M1_CVT 0
+#endif
+
+// Hardware Blackwell sm_120a PTX FP4 (e2m1x2) -> half2 conversion!
 // Single-instruction hardware decode on Blackwell (zero LUT / bitshift overhead).
 __device__ __forceinline__ __half2 cvt_e2m1x2_to_half2(uint32_t byte_val) {
     uint32_t out;
-#if __CUDA_ARCH__ >= 1000
+#if SQUID_HAS_HW_E2M1_CVT
     uint16_t tmp = static_cast<uint16_t>(byte_val);
     asm("{ .reg .b8 b0, b1;\n"
         "  mov.b16 {b0, b1}, %1;\n"
@@ -145,7 +173,7 @@ __device__ __forceinline__ __half2 cvt_e2m1x2_to_half2(uint32_t byte_val) {
 
 // Decode 4 FP4 weights (low 16 bits of w: byte 0 -> h0, byte 1 -> h1), bit-identical to 2x cvt_e2m1x2_to_half2.
 __device__ __forceinline__ void cvt_e2m1x4_to_half2x2(uint32_t w, __half2& h0, __half2& h1) {
-#if __CUDA_ARCH__ >= 1000
+#if SQUID_HAS_HW_E2M1_CVT
     uint32_t r0, r1;
     uint16_t tmp = static_cast<uint16_t>(w);
     asm("{ .reg .b8 b0, b1;\n"
@@ -168,10 +196,10 @@ __device__ __forceinline__ void cvt_e2m1x4_to_half2x2(uint32_t w, __half2& h0, _
 #endif
 }
 
-// Unpack 8 FP4 weights (1 uint32) into 4x half2 with ZERO shifts/masks on Blackwell sm_120!
+// Unpack 8 FP4 weights (1 uint32) into 4x half2 with ZERO shifts/masks on Blackwell sm_120a!
 __device__ __forceinline__ void cvt_e2m1x8_to_half2x4(
     uint32_t w, __half2& h0, __half2& h1, __half2& h2, __half2& h3) {
-#if __CUDA_ARCH__ >= 1000
+#if SQUID_HAS_HW_E2M1_CVT
     uint32_t r0, r1, r2, r3;
     asm("{ .reg .b8 b0, b1, b2, b3;\n"
         "  mov.b32 {b0, b1, b2, b3}, %4;\n"
@@ -470,9 +498,11 @@ __device__ __forceinline__ void store_kv_head_128(
         if (lane == 0) sm[warp] = wm;
         __syncthreads();
         float amax = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
-        float sc = fmaxf(amax / 448.0f, 1e-8f);
-        if (tid == 0) scales[(size_t)slot * NUM_KV_HEADS + h] = __float2half(sc);
-        static_cast<uint8_t*>(cache)[(size_t)slot * KV_DIM + h * HEAD_DIM + tid] = float_to_e4m3(val / sc);
+        // Floor at smallest normal FP16 (2^-14 = 6.103515625e-5) so __float2half never underflows to 0.
+        __half h_sc = __float2half(fmaxf(amax / 448.0f, 0x1p-14f));
+        float sc_q = __half2float(h_sc);
+        if (tid == 0) scales[(size_t)slot * NUM_KV_HEADS + h] = h_sc;
+        static_cast<uint8_t*>(cache)[(size_t)slot * KV_DIM + h * HEAD_DIM + tid] = float_to_e4m3(val / sc_q);
     } else {
         int warp = tid >> 5;
         int lane = tid & 31;
@@ -481,9 +511,11 @@ __device__ __forceinline__ void store_kv_head_128(
         __syncthreads();
         int g = tid >> 6; // 0 (dims 0..63) or 1 (dims 64..127)
         float gmax = fmaxf(sm[g * 2], sm[g * 2 + 1]);
-        float sc = fmaxf(gmax / 7.0f, 1e-8f);
-        if ((tid & 63) == 0) scales[(size_t)slot * KV_Q4_SCALES_PER_TOK + h * 2 + g] = __float2half(sc);
-        int q = max(-7, min(7, __float2int_rn(val / sc))) + 7; // 0..14
+        // Floor at smallest normal FP16 (2^-14 = 6.103515625e-5) and quantize with the exact stored scale.
+        __half h_sc = __float2half(fmaxf(gmax / 7.0f, 0x1p-14f));
+        float sc_q = __half2float(h_sc);
+        if ((tid & 63) == 0) scales[(size_t)slot * KV_Q4_SCALES_PER_TOK + h * 2 + g] = h_sc;
+        int q = max(-7, min(7, __float2int_rn(val / sc_q))) + 7; // 0..14
         int q_odd = __shfl_xor_sync(0xffffffffu, q, 1);
         if ((tid & 1) == 0) {
             static_cast<uint8_t*>(cache)[(size_t)slot * (KV_DIM >> 1) + h * 64 + (tid >> 1)] =

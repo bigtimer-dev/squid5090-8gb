@@ -374,7 +374,7 @@ pub const PrefixStore = struct {
     ) ?u64 {
         if (!self.enabled or tokens.len == 0) return null;
         const th = compute_tokens_hash(tokens, images);
-        for (&self.slots) |*slot| {
+        for (&self.slots, 0..) |*slot, idx| {
             if (!slot.used) continue;
             if (slot.use_mtp != use_mtp or slot.token_count != tokens.len or slot.tokens_hash != th) continue;
             if (!std.mem.eql(i32, slot.tokens, tokens)) continue;
@@ -382,10 +382,43 @@ pub const PrefixStore = struct {
             self.access_seq += 1;
             slot.last_used_seq = self.access_seq;
             slot.last_used_epoch = tiger.epoch_seconds();
-            if (promote_system) slot.is_system_prefix = true;
+            if (promote_system and !slot.is_system_prefix) {
+                slot.is_system_prefix = true;
+                if (self.disk_enabled and slot.on_disk) {
+                    self.sync_slot_header_flags_to_disk(idx);
+                }
+            }
             return slot.slot_id;
         }
         return null;
+    }
+
+    fn sync_slot_header_flags_to_disk(self: *PrefixStore, idx: usize) void {
+        const slot = &self.slots[idx];
+        var path_buf: [640]u8 = undefined;
+        const path_z = self.format_slot_path(&path_buf, idx, false);
+        const fd = tiger.open(path_z, tiger.O_RDWR | tiger.O_CLOEXEC);
+        if (fd < 0) return;
+        defer _ = tiger.close(fd);
+        var hdr: FileHeader = undefined;
+        if (!tiger.read_fd_exact(fd, std.mem.asBytes(&hdr))) return;
+        if (!std.mem.eql(u8, &hdr.magic, &magic_bytes) or
+            hdr.version != format_version or
+            hdr.fingerprint != self.fingerprint or
+            hdr.token_count != slot.token_count or
+            hdr.tokens_hash != slot.tokens_hash)
+        {
+            return;
+        }
+        if (slot.is_system_prefix) {
+            hdr.flags |= flag_system_prefix;
+        } else {
+            hdr.flags &= ~flag_system_prefix;
+        }
+        hdr.last_used_epoch = slot.last_used_epoch;
+        if (tiger.lseek(fd, 0, tiger.SEEK_SET) != 0) return;
+        if (!tiger.write_fd_exact(fd, std.mem.asBytes(&hdr))) return;
+        _ = tiger.fsync(fd);
     }
 
     /// Find the longest stored prefix that exactly matches prompt[0..L] (with L < prompt.len).

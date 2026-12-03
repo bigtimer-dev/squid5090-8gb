@@ -16,9 +16,9 @@ Generated from the `8gb-port` full-codebase audit (`00b8e6c`).
 | **Phase 2** | High-Severity Engine, CUDA & CPU MoE Bugs | 10 / 10 |
 | **Phase 3** | HTTP/SSE Server & Tokenizer Crashes, Security & Parsing | 9 / 9 |
 | **Phase 4** | PrefixStore Persistence & Vision Pipeline Hardening | 5 / 5 |
-| **Phase 5** | Medium / Low Correctness, Precision & Portability Fixes | 0 / 11 |
+| **Phase 5** | Medium / Low Correctness, Precision & Portability Fixes | 11 / 11 |
 | **Phase 6** | Automated Tests, Refactoring & Doc Sync | 0 / 4 |
-| **Total** | | **31 / 46** |
+| **Total** | | **42 / 46** |
 
 ---
 
@@ -226,47 +226,47 @@ Generated from the `8gb-port` full-codebase audit (`00b8e6c`).
 
 ## Phase 5 — Medium / Low Correctness, Precision & Portability Fixes
 
-- [ ] **R32** `[Medium]` **`--use_fast_math` precision hazards in DSpark RoPE (64K–1M) and BasinKV Quest outward rounding**
+- [x] **R32** `[Medium]` **`--use_fast_math` precision hazards in DSpark RoPE (64K–1M) and BasinKV Quest outward rounding** — fixed in `cuda/kernels_dspark.cu` (added IEEE double-precision `dspark_rope_cos_sin` using `pow` + `sincos` immune to `--use_fast_math`) and `cuda/kernels_basin.cu` (switched Quest scale & quantization divisions to `__fdiv_ru` / `__fdiv_rd`); verified via `--use_fast_math` GPU tests (`max_err = 2.979e-8` across `pos = 0..1M`, `0 / 262,144` Quest outward-enclosure violations).
   - **Where:** `build.zig:66`; `cuda/kernels_dspark.cu:109-111,192-194`; `cuda/kernels_basin.cu:103-119`
   - **Fix:** Use IEEE range-reduced `sincosf` / double-precision angle reduction (`fmod`/precomputed table) for DSpark RoPE, and `__fdiv_ru` / `__fdiv_rd` for BasinKV Quest outward bounds.
 
-- [ ] **R33** `[Medium]` **Q4/FP8 KV scale floor underflow & `WHT_Q4` missing inverse in inline fallback**
+- [x] **R33** `[Medium]` **Q4/FP8 KV scale floor underflow & `WHT_Q4` missing inverse in inline fallback** — fixed in `cuda/kernels_common.cuh` (raised FP16 scale floor in `store_kv_head_128` to smallest normal `0x1p-14f` and quantized with `__half2float(h_sc)`) and `cuda/kernels_inkling.cu` (templated `relative_attention_gated_inline_kernel` on `WHT_INV`, fixed `KV_TOTAL_SPLITS`, added 256-thread-barrier-safe inverse WHT-128, and wired `WHT_INV` in `dispatch_relative_attention_fmt`); verified via GPU tests (`fp8_sc = q4_sc = 0.00006104` on `1e-9` inputs, `max_diff(split vs inline WHT_Q4) = 7.037e-5`).
   - **Where:** `cuda/kernels_common.cuh:467-480`; `cuda/kernels_inkling.cu:1202,3278`
   - **Fix:** Raise FP16 scale floor to `>= 6.1e-5f` (or `1e-4f` / smallest normal `2^-14`) and quantize using the rounded `__half2float(h_sc)`; support `wht128_inv` (or forbid `split_buf == nullptr`) for `WHT_Q4`.
 
-- [ ] **R34** `[Medium]` **Unchecked CUDA API/kernel errors & `cudaStreamCaptureModeGlobal` in `cuda_abi.cu` / `kernels_vision.cu`**
+- [x] **R34** `[Medium]` **Unchecked CUDA API/kernel errors & `cudaStreamCaptureModeGlobal` in `cuda_abi.cu` / `kernels_vision.cu`** — fixed in `cuda/cuda_abi.cu` (guarded `bytes == 0`/overflow in `squid_cuda_malloc_host_thp` / `free_host_thp`, switched `squid_cuda_graph_begin` to `cudaStreamCaptureModeThreadLocal`, added `CUDA_CHECK(cudaGetLastError())` on all packing launches, checked all 3 `cudaMemcpyAsync` calls in `squid_adaptive_graph_create`), `cuda/kernels_vision.cu` (propagated `cublasGemmEx` and CUDA API errors + event-creation cleanup on failure), and `cuda/kernels_prefill.cu` (checked `cudaFuncSetAttribute` via `CUDA_CHECK`); verified via GPU THP-0 + graph/inference tests.
   - **Where:** `cuda/cuda_abi.cu:420-451,515-527,543-584,937-939`; `cuda/kernels_vision.cu:315,354-358`; `cuda/kernels_prefill.cu:870-872,904`
   - **Fix:** Check `cudaMemcpyAsync` and `cudaGetLastError()` on packing launches; guard `bytes == 0` in `squid_cuda_malloc_host_thp`; use `cudaStreamCaptureModeThreadLocal` in `squid_cuda_graph_begin`; propagate `cublasGemmEx` / `cudaEventCreateWithFlags` errors in `kernels_vision.cu`.
 
-- [ ] **R35** `[Medium]` **CUDA arch portability (`sm_120` vs `sm_120a`, CUDA 13.1 `L2::cache_hint`, `sm_89` PDL)**
+- [x] **R35** `[Medium]` **CUDA arch portability (`sm_120` vs `sm_120a`, CUDA 13.1 `L2::cache_hint`, `sm_89` PDL)** — fixed in `build.zig` (pass `-DSQUID_CUDA_SM=<num>`), `cuda/kernels_common.cuh` (guarded `cvt.rn.f16x2.e2m1x2` behind `SQUID_HAS_HW_E2M1_CVT` requiring `__CUDA_ARCH_SPECIFIC__`/`__CUDA_ARCH_FAMILY_SPECIFIC__`/`__CUDA_ARCH_FEAT_SM*`, and gated `launch_pdl` PDL attributes on `SQUID_CUDA_SM >= 90` + runtime `cc_major >= 9`), and `cuda/kernels_cpumoe.cu` (guarded `L2::cache_hint` / `createpolicy` on `< sm_80` and CUDA 13.1); verified compiling `kernels_gemv.cu` & `kernels_cpumoe.cu` cleanly for `sm_120`, `sm_120a` (`7,432` hw `cvt.rn.f16x2.e2m1x2` emitted), and running full `sm_89` build on RTX 4060 Laptop.
   - **Where:** `cuda/kernels_common.cuh:16,42-54,123,148,174`; `cuda/kernels_cpumoe.cu:358,368`
   - **Fix:** Guard `cvt.rn.f16x2.e2m1x2` properly for arch-accelerated targets (`__CUDA_ARCH_FEAT_SM100_ALL` / `SM120_ALL` or explicit macro), align `kernels_cpumoe.cu` with the CUDA 13.1 `L2::cache_hint` policy, and skip `cudaLaunchKernelEx` PDL attributes when compiling for `< sm_90`.
 
-- [ ] **R36** `[Medium]` **`cpu_moe.c` secondary fixes: idle keepalive traffic, E4M3 sign bit, `aligned_alloc`, thread leaks, lost wakeups, false sharing**
+- [x] **R36** `[Medium]` **`cpu_moe.c` secondary fixes: idle keepalive traffic, E4M3 sign bit, `aligned_alloc`, thread leaks, lost wakeups, false sharing** — fixed in `cpu/cpu_moe.c` (masked E4M3 scale bytes `& 0x7f` in all 4 integer dots, gated `keepalive_step` on `hot_until` + `isfinite` rate + free on re-init, rounded `aligned_alloc(64, ...)` size up + null-checked in `cpu_moe_reference`, stopped/cleaned up on re-init & `pthread_create` failure, two-stage coordinator-then-workers shutdown with `stop` re-check before `futex_wait_u32` and `job_gen` bump, cache-line padded control atomics in `g`, subtracted `g.phase_t0` in `run_phase` stats); verified under ASan+UBSan (`rel=1.66e-5`/`1.20e-7` on sign-bit scales, `ka_total=0` idle, `stop_ms=3.83`, 64 B atomic alignment, 0 leaks/UB).
   - **Where:** `cpu/cpu_moe.c:326,376,416,456,829-836,885-913,1019-1030,1052-1056,1206-1221,1325-1396,1497-1510`
   - **Fix:** Gate `keepalive_step` on `now_ns() < hot_until` and finite rate; mask E4M3 scale `& 0x7f` in `i16`/`i16x2` dots; round `aligned_alloc` size up to 64 B + null check; clean up threads/buffer on `pthread_create` failure or re-init; re-check `g.stop` before `futex_wait_u32` and bump `job_gen` on stop; cache-line pad control atomics in `g`; subtract `g.phase_t0` in stats.
 
-- [ ] **R37** `[Medium]` **`SQUID_CPU_MOE=1` env parsing mismatch & bypass without decode cache**
+- [x] **R37** `[Medium]` **`SQUID_CPU_MOE=1` env parsing mismatch & bypass without decode cache** — fixed in `src/tiger.zig` (added `env_flag_enabled`), `src/weights.zig` + `src/engine.zig` (unified `SQUID_CPU_MOE` parsing and enabled `dbank_use` on `spec_cpu` paths whenever `cpu_moe_layers != 0` even without a decode bank/cache); verified via Debug+ReleaseFast unit tests and live GPU `SQUID_CPU_MOE=true SQUID_DECODE_CACHE=0 --mtp 3` run.
   - **Where:** `src/weights.zig:1217` vs `src/engine.zig:2121-2122,3430-3438,3525,5286-5288`
   - **Fix:** Unify `SQUID_CPU_MOE` truthiness parsing and allow `spec_cpu` to run when `cpu_moe_active` is true even without a decode bank/cache (or clearly document/enforce the requirement).
 
-- [ ] **R38** `[Medium]` **Shielded side-request `prepare_images` failure wipes active main session**
+- [x] **R38** `[Medium]` **Shielded side-request `prepare_images` failure wipes active main session** — fixed in `src/engine.zig` (tracked `side_wrote_kv` before prefill, preserved `prefix_cache` metadata when `prepare_images` fails under `shield_tokens > 0`, and let `defer` cleanly restore the shield); verified via live server test (1,778-tok main session -> corrupt-IDAT PNG side request fails `prepare_images` -> next main turn gets `cached=1778`).
   - **Where:** `src/engine.zig:3199-3202,3281-3293,3305-3316`
   - **Fix:** Do not zero `prefix_cache.session_len` when `prepare_images` fails before any side-request tokens are written to KV (preserve main session & let defer skip/restore cleanly).
 
-- [ ] **R39** `[Medium]` **`weights.zig` `d_fold_bf16` peak VRAM reservation & `safetensors.zig` `EINTR` retry**
+- [x] **R39** `[Medium]` **`weights.zig` `d_fold_bf16` peak VRAM reservation & `safetensors.zig` `EINTR` retry** — fixed in `src/weights.zig` (included `fold_stage_bytes` alongside `stage_bytes` in `peak_load_scratch_bytes` passed to `plan_host_expert_banks`) and `src/safetensors.zig` (retried `pread` on `EINTR` in `read_chunk`); verified via `zig build` and live MTP load.
   - **Where:** `src/weights.zig:235,887-891`; `src/safetensors.zig:101-117`
   - **Fix:** Account for `d_fold_bf16` concurrent with `d_stage` in VRAM budget planning; retry `pread` on `EINTR` in `safetensors.zig:read_chunk`.
 
-- [ ] **R40** `[Medium]` **Server streaming & JSON parser edge cases**
+- [x] **R40** `[Medium]` **Server streaming & JSON parser edge cases** — fixed in `src/server.zig` (UTF-8-aligned SSE stop-hold slicing, `echo` + `stop` + chunked streaming in `/v1/completions`, `500 Internal Server Error`, `skip_json_value` fallback on oversized strings) and `src/tokenizer.zig` (`parse_json_string` restores `pos` on overflow/error, `Tokenizer.load` OOB/EOF/range guards + `defer` cleanup on failure, RFC-3629 continuation/overlong/surrogate validation in `next_utf8`); verified via Debug+ReleaseFast unit tests and live server streaming `echo`+`stop`, emoji UTF-8 + stop, and oversized `model`/`stop` recovery.
   - **Where:** `src/server.zig:204-313,584,882-890,1001,1134-1177,1724-1730,1762-1776`; `src/tokenizer.zig:143-146,185,211,308,318,752-775,953-1053`
   - **Fix:** Align SSE stop-hold slicing to `valid_utf8_prefix_len`; support `stop` and `echo` in streaming `/v1/completions`; fix `500` status phrase (`"Internal Server Error"`); restore/consume `pos` when `parse_json_string` overflows `out_buf`; fix `Tokenizer.load` OOB guards, leaks on error, and `next_utf8` continuation validation.
 
-- [ ] **R41** `[Low]` **Minor leaks & diagnostics (`engine.zig`, `main.zig`, `tiger.zig`, `kernels_gemv.cu`, `kernels_basin.cu`)**
+- [x] **R41** `[Low]` **Minor leaks & diagnostics (`engine.zig`, `main.zig`, `tiger.zig`, `kernels_gemv.cu`, `kernels_basin.cu`)** — fixed in `src/engine.zig` (freed `score_*` slices in `deinit()`, translated device->host pointers in `dcache_tail_verify`, logged `self.kv_format.name()`), `src/tiger.zig` (used `std.Io.Writer.fixed` in `print_stdout`/`print_stderr`), `cuda/kernels_gemv.cu` (added `pos_offset` in `lm_head_stage2_argmax_kernel` for `B > 8` loop), `cuda/kernels_basin.cu` (bounded slot/protection loops against `BASIN_SINK_BLKS + s_cnt`), `cuda/kernels_prefill.cu` (clamped negative `SQUID_PREFILL_STAGE_MB`/`MIN_B`/`TM32_MAX`), and `src/main.zig` (`vision_test()` cleanup); verified via unit tests and live GPU `--kv-basin --kv bf16` (`kv=q4` logged) + `SQUID_DECODE_CACHE_TAIL_CHECK=1`.
   - **Where:** `src/engine.zig:981,2018-2022,2055-2059`; `src/main.zig:454-488`; `src/tiger.zig:343-351`; `cuda/kernels_gemv.cu:2347-2353`; `cuda/kernels_basin.cu:337,454`; `cuda/kernels_prefill.cu:1618`
   - **Fix:** Free `score_*` buffers in `Engine.deinit()`; translate device->host pointers in `dcache_tail_verify`; log `self.kv_format.name()`; clean up `vision_test()`; avoid printing uninitialized `stack_buffer` tail in `tiger.print_std*`; clamp negative `SQUID_PREFILL_STAGE_MB`; pass per-token pos offset in `launch_lm_head_argmax` `default` branch; bound `s_prot` against `BASIN_SINK_BLKS + s_cnt`.
 
-- [ ] **R42** `[Low]` **PrefixStore disk flag sync (`flag_system_prefix`) & `vision.zig` base64/TurboJPEG polish**
+- [x] **R42** `[Low]` **PrefixStore disk flag sync (`flag_system_prefix`) & `vision.zig` base64/TurboJPEG polish** — fixed in `src/prefix_store.zig` (synced `flag_system_prefix` + `fsync` to on-disk `FileHeader` on RAM promotion in `has_exact`), `src/vision.zig` (rejected misplaced/excess `=` padding & stray tails and decoded `\u00XX` JSON escapes in `base64_decode`), and `cpu/image_decode.c` (switched TurboJPEG 3/2.x macro guards to `TURBOJPEG_VERSION_NUMBER`/`TJ_NUMERR` and distinguished `TJERR_WARNING` from `TJERR_FATAL`); verified via Debug+ReleaseFast unit tests (`PrefixStore` reload preserves `is_system_prefix`, `base64_decode` edge cases) and ASan+UBSan `image_decode` test (truncated-EOI `TJERR_WARNING` decodes cleanly, fatal corrupt JPEG returns `NULL`).
   - **Where:** `src/prefix_store.zig:288`; `src/vision.zig:116-167`; `cpu/image_decode.c:99`
   - **Fix:** Persist `flag_system_prefix` promotion when promoted in RAM; reject misplaced `=` padding / handle JSON `\u002f`/`\u002b` in base64 decoder; distinguish `TJERR_WARNING` from `TJERR_FATAL` in TurboJPEG decode.
 
