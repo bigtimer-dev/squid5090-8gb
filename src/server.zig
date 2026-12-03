@@ -57,6 +57,7 @@ pub const ServerConfig = struct {
     default_top_p: f32 = 0.95,
     default_top_k: i32 = 0,
     context_tokens_max: u32 = 65536,
+    default_max_tokens: u32 = 65536,
     raw_thinking: bool = false,
     keep_history_thinking: bool = false,
     cache_dir: []const u8 = "",
@@ -420,8 +421,8 @@ pub fn run_openai_server(
     var prng_state: u64 = tiger.clock_monotonic_ns() ^ 0x9e3779b97f4a7c15;
 
     tiger.print_stdout(
-        "[server] TigerStyle Zig OpenAI API listening on http://{s}:{d}/v1 (model={s}, ctx={d}, mtp={d}, zero-malloc=on)\n",
-        .{ config.host, config.port, config.model_name, config.context_tokens_max, config.default_mtp },
+        "[server] TigerStyle Zig OpenAI API listening on http://{s}:{d}/v1 (model={s}, ctx={d}, max_out={d}, mtp={d}, zero-malloc=on)\n",
+        .{ config.host, config.port, config.model_name, config.context_tokens_max, config.default_max_tokens, config.default_mtp },
     );
 
     var pfds = [2]tiger.PollFd{
@@ -717,7 +718,7 @@ fn handle_connection(
         var bw = tiger.ByteWriter.init(buffers.response_buf);
         const ok = bw.try_append_slice("{\"object\":\"list\",\"data\":[{\"id\":") and
             bw.try_append_json_escaped(config.model_name) and
-            bw.try_append_fmt(",\"object\":\"model\",\"created\":{d},\"owned_by\":\"squid5090\",\"max_model_len\":{d}}}]}}", .{ tiger.epoch_seconds(), config.context_tokens_max });
+            bw.try_append_fmt(",\"object\":\"model\",\"created\":{d},\"owned_by\":\"squid5090\",\"max_model_len\":{d},\"max_output_tokens\":{d}}}]}}", .{ tiger.epoch_seconds(), config.context_tokens_max, config.default_max_tokens });
         if (!ok) {
             send_error_json(fd, 500, "Response exceeded server buffer capacity", "server_error", buffers.response_buf);
             return;
@@ -763,7 +764,7 @@ fn handle_chat_completions(
     var req_model: []const u8 = config.model_name;
     var effort_buf: [32]u8 = undefined;
     var effort: []const u8 = config.default_effort;
-    var max_tokens: i32 = 65536;
+    var max_tokens: i32 = @intCast(if (config.default_max_tokens > 0) config.default_max_tokens else 65536);
     var has_max_completion_tokens: bool = false;
     var req_temp: f32 = config.default_temperature;
     var req_top_p: f32 = config.default_top_p;
