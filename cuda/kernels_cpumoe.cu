@@ -12,6 +12,7 @@
 namespace {
 
 constexpr int kHidden = 2304;
+constexpr int kNumExperts = 128;
 constexpr int kThreads = 256;
 constexpr uint64_t kTimeoutNs = 10ull * 1000 * 1000 * 1000;
 
@@ -122,7 +123,8 @@ __global__ void __launch_bounds__(kThreads) cpu_moe_post_cache_kernel(
     __shared__ uint32_t s_cpu_mask;
     const int tid = threadIdx.x;
     if (tid < 32) {
-        const int e = (tid < 8) ? ids[tid] : 0;
+        const int raw_e = (tid < 8) ? ids[tid] : 0;
+        const int e = (raw_e >= 0 && raw_e < kNumExperts) ? raw_e : 0;
         int c = (tid < 8) ? cmap_l[e] : -1;
         uint32_t gmask = __ballot_sync(0xffffffffu, c >= 0) & 0xffu;
         // At most pcie_h slots cached: the GPU also streams the first uncached expert from the host bank over PCIe
@@ -152,7 +154,8 @@ __global__ void __launch_bounds__(kThreads) cpu_moe_post_cache_kernel(
     uint4* xd = reinterpret_cast<uint4*>(sh->x);
     for (int i = tid; i < kHidden / 8; i += kThreads) xd[i] = xs[i];
     if (tid < 8) {
-        sh->ids[tid] = ids[tid];
+        const int raw_e = ids[tid];
+        sh->ids[tid] = (raw_e >= 0 && raw_e < kNumExperts) ? raw_e : 0;
         sh->wts[tid] = wts[tid];
     }
     __shared__ uint32_t s_seq;
@@ -191,7 +194,8 @@ __global__ void __launch_bounds__(kThreads) cpu_moe_post_cache_multi_kernel(
     __syncthreads();
     if (w < n) {
         int32_t* gl = glist + 32 * w;
-        const int e = (lane < 8) ? ids[8 * w + lane] : 0;
+        const int raw_e = (lane < 8) ? ids[8 * w + lane] : 0;
+        const int e = (raw_e >= 0 && raw_e < kNumExperts) ? raw_e : 0;
         int c = (lane < 8) ? cmap_l[e] : -1;
         uint32_t gmask = __ballot_sync(0xffffffffu, c >= 0) & 0xffu;
         if (__popc(gmask) <= pcie_h && gmask != 0xffu) {
@@ -236,7 +240,8 @@ __global__ void __launch_bounds__(kThreads) cpu_moe_post_cache_multi_kernel(
         if (s_mask[t]) reinterpret_cast<uint4*>(sh->mt_x[t])[j] = reinterpret_cast<const uint4*>(x_h + (size_t)t * kHidden)[j];
     }
     if (tid < 8 * n) {
-        sh->mt_ids[tid >> 3][tid & 7] = ids[tid];
+        const int raw_e = ids[tid];
+        sh->mt_ids[tid >> 3][tid & 7] = (raw_e >= 0 && raw_e < kNumExperts) ? raw_e : 0;
         sh->mt_wts[tid >> 3][tid & 7] = wts[tid];
     }
     if (tid < n) sh->mt_mask[tid] = s_mask[tid];

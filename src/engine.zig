@@ -2427,7 +2427,12 @@ pub const Engine = struct {
         self.basin_flush_and_seal_to(pos);
         const rem: u32 = pos & 15;
         if (rem == 0) return;
+        // If `pos` is already inside sealed blocks, `basin_host_*` already holds exact [0..pos);
+        // copying from the circular VRAM tail ring would overwrite host KV with newer wrapped tokens.
+        if (pos <= self.basin_sealed_blks * basin_block_tokens) return;
         const tok0: u32 = pos & ~@as(u32, 15);
+        const cur_pos: u32 = @intCast(@max(self.current_position, 0));
+        if (tok0 < cur_pos -| basin_tail_cap) return;
         const r_slot: u32 = tok0 % basin_tail_cap;
         const r_k_off: usize = @as(usize, r_slot) * (constants.kv_dim / 2);
         const r_s_off: usize = @as(usize, r_slot) * constants.kv_q4_scales_per_token * 2;
@@ -3430,14 +3435,17 @@ pub const Engine = struct {
         const spec_cpu: bool = use_mtp and self.cpu_moe_layers != 0;
         const use_adaptive: bool = use_mtp and !spec_cpu and self.use_graphs and num_drafts == constants.mtp_draft_count_max and self.spec_threshold > 0.0;
         const spec_cpu_adapt: bool = spec_cpu and self.spec_cpu_adapt and self.use_graphs and num_drafts == constants.mtp_draft_count_max and self.spec_threshold > 0.0;
+        const spec_room_ok: bool = !use_mtp or (@as(u64, @intCast(self.current_position)) + (num_drafts + 1) <= self.context_tokens_max);
         if (spec_cpu) {
             tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_anchor), @ptrCast(&first_tok), @sizeOf(i32), self.stream));
             self.dcache_lazy_armed = true;
             self.ensure_decode_bank();
             self.dcache_lazy_armed = false;
-            self.dbank_use = self.dbank_layer >= 0 or self.dcache_n > 0;
-            if (spec_cpu_adapt) self.ensure_adaptive_graphs() else self.ensure_spec_graph(num_drafts);
-            self.dbank_use = false;
+            if (spec_room_ok) {
+                self.dbank_use = self.dbank_layer >= 0 or self.dcache_n > 0;
+                if (spec_cpu_adapt) self.ensure_adaptive_graphs() else self.ensure_spec_graph(num_drafts);
+                self.dbank_use = false;
+            }
         } else if (!use_mtp) {
             tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(&first_tok), @sizeOf(i32), self.stream));
             self.dcache_lazy_armed = true;
@@ -3446,18 +3454,19 @@ pub const Engine = struct {
             self.ensure_b1_graph();
         } else if (use_adaptive) {
             tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_anchor), @ptrCast(&first_tok), @sizeOf(i32), self.stream));
-            self.ensure_adaptive_graphs();
+            if (spec_room_ok) self.ensure_adaptive_graphs();
         } else {
             tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_anchor), @ptrCast(&first_tok), @sizeOf(i32), self.stream));
-            self.ensure_spec_graph(num_drafts);
+            if (spec_room_ok) self.ensure_spec_graph(num_drafts);
         }
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
 
         // --- DECODE ---
         var prev_fed_tok: i32 = first_tok;
+        var spec_stopped: bool = false;
         const decode_start_ns: u64 = tiger.clock_monotonic_ns();
         if (!use_mtp) {
-            while (stats.generated_tokens < max_new_tokens) {
+            while (stats.generated_tokens < max_new_tokens and @as(u64, @intCast(self.current_position)) < self.context_tokens_max) {
                 if (self.dcache_tail_on > 0) {
                     const cp: u32 = @intCast(self.current_position);
                     if (@as(u64, cp) + 1 + self.dcache_tail_margin > self.dcache_tail_pos[self.dcache_tail_on - 1]) self.dcache_tail_guard(cp + 1);
@@ -3510,6 +3519,8 @@ pub const Engine = struct {
             const ds_ks_const: [constants.mtp_layer_count]?*const anyopaque = .{ self.ds_k_scale[0], self.ds_k_scale[1], self.ds_k_scale[2] };
             const ds_vs_const: [constants.mtp_layer_count]?*const anyopaque = .{ self.ds_v_scale[0], self.ds_v_scale[1], self.ds_v_scale[2] };
             while (stats.generated_tokens < max_new_tokens) {
+                // Never let a speculative pass write KV slots >= context_tokens_max (which would wrap onto BOS/sinks).
+                if (@as(u64, @intCast(self.current_position)) + batch_u > self.context_tokens_max) break;
                 // A pass writes KV positions [cp, cp + batch): keep the tail slots clear of all of them.
                 if (self.dcache_tail_on > 0) {
                     const cp: u32 = @intCast(self.current_position);
@@ -3550,8 +3561,8 @@ pub const Engine = struct {
                         self.prefix_cache.session_tokens[self.prefix_cache.session_len] = fed;
                         self.prefix_cache.session_len += 1;
                     }
-                    prev_fed_tok = self.h_accepted.?[n_acc - 1];
                 }
+                prev_fed_tok = self.h_accepted.?[n_acc - 1];
                 stats.spec_steps += 1;
                 stats.total_drafts += @intCast(width - 1);
                 stats.total_accepted += (n_acc - 1);
@@ -3577,11 +3588,12 @@ pub const Engine = struct {
                         break;
                     }
                 }
-                if (stop_now) break;
+                if (stop_now) {
+                    spec_stopped = true;
+                    break;
+                }
                 if (self.dcache_adapt_n > 0 and stats.generated_tokens / self.dcache_adapt_n != gen_before / self.dcache_adapt_n) self.adapt_decode_cache();
             }
-            self.dcache_fill_join();
-            if (self.dcache_tail_check) self.dcache_tail_verify();
             if (spec_cpu_adapt) std.debug.print("[spec] adaptive widths 2 / 4 / 8: {d} / {d} / {d} passes (threshold {d:.2})\n", .{ width_passes[0], width_passes[1], width_passes[2], self.spec_threshold });
         } else if (use_adaptive) {
             // Hybrid O(1) Prompt-Lookup + Overlapped Adaptive {2, 4, 8} DSpark Speculative Decode!
@@ -3595,6 +3607,8 @@ pub const Engine = struct {
 
             var draft_in_flight: bool = false;
             while (stats.generated_tokens < max_new_tokens) {
+                // Adaptive passes can verify up to mtp_block_size_max (8) tokens: break to B=1 tail before KV wrap.
+                if (@as(u64, @intCast(self.current_position)) + constants.mtp_block_size_max > self.context_tokens_max) break;
                 var lookup_hit: bool = false;
                 if (self.use_prompt_lookup) {
                     const out_ptr: *[constants.mtp_draft_count_max]i32 = @ptrCast(self.h_lookup_drafts.?);
@@ -3637,8 +3651,8 @@ pub const Engine = struct {
                         self.prefix_cache.session_tokens[self.prefix_cache.session_len] = fed;
                         self.prefix_cache.session_len += 1;
                     }
-                    prev_fed_tok = self.h_accepted.?[n_acc - 1];
                 }
+                prev_fed_tok = self.h_accepted.?[n_acc - 1];
 
                 stats.spec_steps += 1;
                 stats.total_drafts += @intCast(chosen_w_i32 - 1);
@@ -3665,7 +3679,10 @@ pub const Engine = struct {
                         break;
                     }
                 }
-                if (stop_now) break;
+                if (stop_now) {
+                    spec_stopped = true;
+                    break;
+                }
             }
             // Drain any trailing overlapped draft cleanly before returning
             if (draft_in_flight) {
@@ -3673,7 +3690,9 @@ pub const Engine = struct {
             }
         } else {
             const batch: i32 = @intCast(num_drafts + 1);
+            const batch_u: u32 = @intCast(batch);
             while (stats.generated_tokens < max_new_tokens) {
+                if (@as(u64, @intCast(self.current_position)) + batch_u > self.context_tokens_max) break;
                 if (self.use_graphs) {
                     tiger.assert_cuda(cuda.squid_cuda_graph_launch(self.spec_graph_exec[num_drafts].?, self.stream));
                 } else {
@@ -3721,8 +3740,8 @@ pub const Engine = struct {
                         self.prefix_cache.session_tokens[self.prefix_cache.session_len] = fed;
                         self.prefix_cache.session_len += 1;
                     }
-                    prev_fed_tok = self.h_accepted.?[n_acc - 1];
                 }
+                prev_fed_tok = self.h_accepted.?[n_acc - 1];
 
                 stats.spec_steps += 1;
                 stats.total_drafts += num_drafts;
@@ -3748,8 +3767,51 @@ pub const Engine = struct {
                         break;
                     }
                 }
-                if (stop_now) break;
+                if (stop_now) {
+                    spec_stopped = true;
+                    break;
+                }
             }
+        }
+        // Final <= num_drafts tokens near context_tokens_max: finish with exact B=1 steps (committing DSpark)
+        // so global KV never wraps onto slot 0 and current_position never overshoots context_tokens_max.
+        if (use_mtp and !spec_stopped and stats.generated_tokens < max_new_tokens and @as(u64, @intCast(self.current_position)) < self.context_tokens_max) {
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_tokens), @ptrCast(&prev_fed_tok), @sizeOf(i32), self.stream));
+            while (stats.generated_tokens < max_new_tokens and @as(u64, @intCast(self.current_position)) < self.context_tokens_max) {
+                if (self.dcache_tail_on > 0) {
+                    const cp: u32 = @intCast(self.current_position);
+                    if (@as(u64, cp) + 1 + self.dcache_tail_margin > self.dcache_tail_pos[self.dcache_tail_on - 1]) self.dcache_tail_guard(cp + 1);
+                }
+                if (self.cpu_moe_layers != 0) cuda.cpu_moe_kick();
+                self.dbank_use = self.dbank_layer >= 0 or self.dcache_n > 0;
+                self.record_target_forward(1, true, true);
+                self.dbank_use = false;
+                cuda.squid_launch_inc_pos_and_copy_tok(self.d_pos, &self.d_tokens[0], &self.d_next_tokens[0], self.stream);
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.h_accepted.?), @ptrCast(self.d_next_tokens), @sizeOf(i32), self.stream));
+                if (self.dcache_npend > 0) self.dcache_fill_topup();
+                tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+                if (self.dcache_npend > 0) self.dcache_fill_poll();
+
+                if (self.prefix_cache.enabled and shield_tokens == 0 and self.prefix_cache.session_len < self.context_tokens_max) {
+                    self.prefix_cache.session_tokens[self.prefix_cache.session_len] = prev_fed_tok;
+                    self.prefix_cache.session_len += 1;
+                }
+                const tok: i32 = self.h_accepted.?[0];
+                prev_fed_tok = tok;
+                if (out_tokens.len > 0) out_tokens[stats.generated_tokens] = tok;
+                stats.generated_tokens += 1;
+                stats.last_token_id = tok;
+                self.current_position += 1;
+                if (self.basin_enabled) self.basin_flush_and_seal_to(@intCast(self.current_position));
+                if (on_token) |cb| {
+                    if (!cb(callback_context.?, tok)) break;
+                }
+                if (tok == constants.eos_token_id) break;
+            }
+        }
+        if (spec_cpu) {
+            self.dcache_fill_join();
+            if (self.dcache_tail_check) self.dcache_tail_verify();
         }
         stats.decode_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - decode_start_ns)) / 1_000_000.0;
 

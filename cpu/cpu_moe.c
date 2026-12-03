@@ -620,17 +620,18 @@ static void phase_down(const LayerBanks* lb, const VisitState* vs, int r0, int r
                 pfc = c0 + (size_t)g_pf_pairs * 2 * row_cb;
                 pfs = s0 + (size_t)g_pf_pairs * 2 * row_sb;
             }
+            const int ks = (k == vs->k0) ? vs->ks : 0;
             if (g_kernel == KERNEL_I16X2) {
-                rows2_dot_i16x2(c0, s0, c1, s1, &vs->aq[k], INTER, &d0, &d1, pfc, pfs, k == vs->k0 ? vs->ks / 64 : 0);
+                rows2_dot_i16x2(c0, s0, c1, s1, &vs->aq[k], INTER, &d0, &d1, pfc, pfs, ks / 64);
             } else if (g_kernel == KERNEL_I16) {
-                rows2_dot_i16(c0, s0, c1, s1, &vs->aq[k], INTER, &d0, &d1, pfc, pfs, k == vs->k0 ? vs->ks / 64 : 0);
+                rows2_dot_i16(c0, s0, c1, s1, &vs->aq[k], INTER, &d0, &d1, pfc, pfs, ks / 64);
             } else if (g_kernel == KERNEL_FP32) {
-                rows2_dot_avx512(c0, s0, c1, s1, vs->acts[k], INTER, &d0, &d1);
+                rows2_dot_avx512(c0 + ks / 2, s0 + ks / 16, c1 + ks / 2, s1 + ks / 16, vs->acts[k] + ks, INTER - ks, &d0, &d1);
             } else {
                 float x[INTER];
-                unsplit(vs->acts[k], x, INTER);
-                d0 = row_dot_ref(c0, s0, x, INTER);
-                d1 = row_dot_ref(c1, s1, x, INTER);
+                unsplit(vs->acts[k] + ks, x, INTER - ks);
+                d0 = row_dot_ref(c0 + ks / 2, s0 + ks / 16, x, INTER - ks);
+                d1 = row_dot_ref(c1 + ks / 2, s1 + ks / 16, x, INTER - ks);
             }
             const float es = lb->es2[e];
             acc0 = fmaf(vs->wts[k], d0 * es, acc0);
@@ -666,17 +667,18 @@ static void phase_down_kouter(const LayerBanks* lb, const VisitState* vs, int r0
                 pfc = c0 + (size_t)g_pf_pairs * 2 * row_cb;
                 pfs = s0 + (size_t)g_pf_pairs * 2 * row_sb;
             }
+            const int ks = (k == vs->k0) ? vs->ks : 0;
             if (g_kernel == KERNEL_I16X2) {
-                rows2_dot_i16x2(c0, s0, c1, s1, &vs->aq[k], INTER, &d0, &d1, pfc, pfs, k == vs->k0 ? vs->ks / 64 : 0);
+                rows2_dot_i16x2(c0, s0, c1, s1, &vs->aq[k], INTER, &d0, &d1, pfc, pfs, ks / 64);
             } else if (g_kernel == KERNEL_I16) {
-                rows2_dot_i16(c0, s0, c1, s1, &vs->aq[k], INTER, &d0, &d1, pfc, pfs, k == vs->k0 ? vs->ks / 64 : 0);
+                rows2_dot_i16(c0, s0, c1, s1, &vs->aq[k], INTER, &d0, &d1, pfc, pfs, ks / 64);
             } else if (g_kernel == KERNEL_FP32) {
-                rows2_dot_avx512(c0, s0, c1, s1, vs->acts[k], INTER, &d0, &d1);
+                rows2_dot_avx512(c0 + ks / 2, s0 + ks / 16, c1 + ks / 2, s1 + ks / 16, vs->acts[k] + ks, INTER - ks, &d0, &d1);
             } else {
                 float x[INTER];
-                unsplit(vs->acts[k], x, INTER);
-                d0 = row_dot_ref(c0, s0, x, INTER);
-                d1 = row_dot_ref(c1, s1, x, INTER);
+                unsplit(vs->acts[k] + ks, x, INTER - ks);
+                d0 = row_dot_ref(c0 + ks / 2, s0 + ks / 16, x, INTER - ks);
+                d1 = row_dot_ref(c1 + ks / 2, s1 + ks / 16, x, INTER - ks);
             }
             acc[r - r0] = fmaf(wk, d0 * es, acc[r - r0]);
             if (two) acc[r + 1 - r0] = fmaf(wk, d1 * es, acc[r + 1 - r0]);
@@ -693,7 +695,7 @@ typedef struct {
     int n;                         // tokens in the request
     int nd;                        // distinct experts
     int de[MT_MAX * TOPK];         // expert of distinct entry d
-    int nu[MT_MAX * TOPK];         // its users (at most one per token: a token's top-8 are distinct experts)
+    int nu[MT_MAX * TOPK];         // its users (<= MT_MAX; split across entries if a token repeats an expert)
     uint8_t ut[MT_MAX * TOPK][MT_MAX], uk[MT_MAX * TOPK][MT_MAX];  // user u of d: token, top-k slot
     int nsl[MT_MAX], sl[MT_MAX][TOPK];                             // per token: CPU slots, ascending
     int ids[MT_MAX][TOPK];
@@ -818,6 +820,7 @@ typedef struct {
     pthread_t th;
     int idx;
     int cpu;
+    uint32_t init_seq;             // initial job_gen (workers) or req_seq (coordinator), snapshotted before pthread_create
 } Worker;
 
 static struct {
@@ -1005,7 +1008,7 @@ static void* worker_main(void* arg) {
     Worker* w = (Worker*)arg;
     pin_to_cpu(w->cpu);
     _mm_setcsr(_mm_getcsr() & ~0x8040u);  // no DAZ/FTZ: E4M3 subnormal scales pass through f32 denormals
-    uint32_t seen = atomic_load(&g.job_gen);
+    uint32_t seen = w->init_seq;
     unsigned spins = 0;
     for (;;) {
         const uint32_t gen = atomic_load_explicit(&g.job_gen, memory_order_acquire);
@@ -1068,7 +1071,7 @@ static void handle_request(uint32_t seq) {
     vs->mode = (int)sh->mode;  // only CPU_MOE_MODE_FULL is issued
     const uint32_t mask = sh->slot_mask & 0xffu;
     vs->k0 = mask ? 0 : (sh->slot_begin < TOPK ? (int)sh->slot_begin : TOPK - 1);
-    vs->ks = (!mask && KERNEL_IS_INT(g_kernel) && sh->k_split > 0 && sh->k_split < INTER && sh->k_split % 128 == 0) ? (int)sh->k_split : 0;
+    vs->ks = (!mask && sh->k_split > 0 && sh->k_split < INTER && sh->k_split % 128 == 0) ? (int)sh->k_split : 0;
     set_slots(vs, mask);
     if (vs->layer < 0 || vs->layer >= MAX_LAYERS || !g.layers[vs->layer].w13_codes) vs->layer = 0;  // never fault
     for (int k = 0; k < TOPK; ++k) {
@@ -1154,7 +1157,7 @@ static void handle_multi(uint32_t seq) {
             g_mt.sl[t][g_mt.nsl[t]++] = k;
             const int e = g_mt.ids[t][k];
             int d = 0;
-            while (d < g_mt.nd && g_mt.de[d] != e) ++d;
+            while (d < g_mt.nd && (g_mt.de[d] != e || g_mt.nu[d] >= MT_MAX)) ++d;
             if (d == g_mt.nd) { g_mt.de[d] = e; g_mt.nu[d] = 0; g_mt.nd++; }
             g_mt.ut[d][g_mt.nu[d]] = (uint8_t)t;
             g_mt.uk[d][g_mt.nu[d]] = (uint8_t)k;
@@ -1188,7 +1191,7 @@ static void* coordinator_main(void* arg) {
     Worker* w = (Worker*)arg;
     pin_to_cpu(w->cpu);
     _mm_setcsr(_mm_getcsr() & ~0x8040u);
-    uint32_t last = *(volatile uint32_t*)&g.sh->req_seq;
+    uint32_t last = w->init_seq;
     unsigned spins = 0;
     uint64_t cold_since = 0;
     for (;;) {
@@ -1348,9 +1351,12 @@ int cpu_moe_start(CpuMoeShared* shared_host, int n_threads, const int* cpus) {
     }
     atomic_store(&g.stop, 0);
     atomic_store(&g.hot_until, 0);
+    const uint32_t init_job_gen = atomic_load_explicit(&g.job_gen, memory_order_relaxed);
+    const uint32_t init_req_seq = *(const volatile uint32_t*)&shared_host->req_seq;
     for (int i = 0; i < n_threads; ++i) {
         g.workers[i].idx = i;
         g.workers[i].cpu = cpus ? cpus[i] : i;
+        g.workers[i].init_seq = (i == 0) ? init_req_seq : init_job_gen;
     }
     // SQUID_CPU_MOE_CPUS=a,b,c,...: thread i runs on the i-th listed CPU (overrides the caller's list).
     const char* cl = getenv("SQUID_CPU_MOE_CPUS");
