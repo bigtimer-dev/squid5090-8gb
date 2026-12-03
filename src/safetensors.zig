@@ -354,7 +354,7 @@ const Span = struct {
     length: usize,
 };
 
-fn parse_dtype(raw: []const u8) DType {
+pub fn parse_dtype(raw: []const u8) DType {
     if (std.mem.eql(u8, raw, "BF16")) return .bf16;
     if (std.mem.eql(u8, raw, "F16")) return .f16;
     if (std.mem.eql(u8, raw, "F32")) return .f32;

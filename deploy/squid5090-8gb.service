@@ -1,0 +1,60 @@
+# 8 GB NVIDIA GPU (RTX 4060 Laptop / sm_89) + AVX-512 CPU MoE systemd unit.
+# Matches the recommended 128K BasinKV + WHT-INT4 local SWA daily driver in
+# README.md and USAGE_AND_RECOMMENDATIONS.txt.
+# For RTX 5090 (32 GB VRAM) dense defaults, see deploy/squid5090.service.
+
+[Unit]
+Description=squid5090 Inkblot-2-Mini Inference Engine & OpenAI API Server (8 GB VRAM + CPU MoE)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/squid5090
+Environment="LD_LIBRARY_PATH=/opt/cuda/lib64:/usr/local/cuda/lib64"
+# Optional: require Authorization: Bearer <key>
+# Environment="SQUID_API_KEY=your-secret-key"
+
+# Hybrid CPU + GPU MoE & decode cache (20/48 VRAM banks + 96 Bank-B slots, ~91 tok/s @ 62K)
+Environment="SQUID_CPU_MOE=1"
+Environment="SQUID_CPU_MOE_GPU_SLOTS=1"
+Environment="SQUID_CPU_MOE_DOWN=kouter"
+Environment="SQUID_CPU_MOE_L2PF=2"
+Environment="SQUID_CPU_MOE_KEEPALIVE=20"
+Environment="SQUID_MOE_UP_PERSIST=1"
+Environment="SQUID_MOE_DOWN_PERSIST=1"
+Environment="SQUID_CTRL_SPLIT=1"
+Environment="SQUID_DECODE_CACHE=/opt/squid5090/tools/decode-cache/inkblot-2-mini-routing-prior.bin"
+Environment="SQUID_DECODE_CACHE_LAYERS=host"
+Environment="SQUID_DECODE_CACHE_PCIE=2"
+Environment="SQUID_DECODE_CACHE_ADAPT=16,16,0.9,4,reset"
+Environment="SQUID_DECODE_CACHE_TAIL=256"
+Environment="SQUID_DECODE_CACHE_DEMOTE=300"
+Environment="SQUID_DECODE_CACHE_LAZY=1"
+Environment="SQUID_LOCAL_KV=wht_q4"
+Environment="SQUID_DECODE_CACHE_N2=96"
+
+# Default: 128K BasinKV + WHT-INT4 local SWA, host-pinned embeddings, DSpark MTP=7.
+# For 256K context: change --ctx 262144 and SQUID_DECODE_CACHE_N2=80.
+# For strictly dense global KV: replace --kv-basin with --kv wht_q4 and remove SQUID_DECODE_CACHE_N2.
+# Omit --uncensor for the official thinkingmachines/Inkling-2-Mini checkpoint.
+ExecStart=/opt/squid5090/zig-out/bin/squid5090 serve /opt/models/inkblot-2-mini-uncensored-squid \
+    --uncensor /opt/models/inkblot-2-mini-uncensored-squid/uncensor.safetensors \
+    --host 127.0.0.1 \
+    --port 8080 \
+    --mode nvfp4 \
+    --embed-host \
+    --mtp 7 \
+    --ctx 131072 \
+    --kv-basin
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=65536
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

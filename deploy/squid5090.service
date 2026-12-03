@@ -1,5 +1,9 @@
+# Upstream RTX 5090 (32 GB VRAM) systemd unit.
+# For 8 GB NVIDIA GPUs (e.g. RTX 4060 Laptop + AVX-512 CPU MoE + BasinKV),
+# use deploy/squid5090-8gb.service instead.
+
 [Unit]
-Description=squid5090 Inkling-2-Mini Inference Engine & OpenAI API Server
+Description=squid5090 Inkling-2-Mini Inference Engine & OpenAI API Server (RTX 5090 32 GB)
 After=network-online.target
 Wants=network-online.target
 

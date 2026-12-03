@@ -17,8 +17,8 @@ Generated from the `8gb-port` full-codebase audit (`00b8e6c`).
 | **Phase 3** | HTTP/SSE Server & Tokenizer Crashes, Security & Parsing | 9 / 9 |
 | **Phase 4** | PrefixStore Persistence & Vision Pipeline Hardening | 5 / 5 |
 | **Phase 5** | Medium / Low Correctness, Precision & Portability Fixes | 11 / 11 |
-| **Phase 6** | Automated Tests, Refactoring & Doc Sync | 0 / 4 |
-| **Total** | | **42 / 46** |
+| **Phase 6** | Automated Tests, Refactoring & Doc Sync | 4 / 4 |
+| **Total** | | **46 / 46** |
 
 ---
 
@@ -274,18 +274,18 @@ Generated from the `8gb-port` full-codebase audit (`00b8e6c`).
 
 ## Phase 6 — Automated Tests, Refactoring & Doc Sync
 
-- [ ] **R43** `[Engineering]` **Add `zig build test` unit test suite**
+- [x] **R43** `[Engineering]` **Add `zig build test` unit test suite** — added GPU-free `test` step in `build.zig` (links only libc + `cpu/image_decode.c`, no `nvcc`/CUDA) and 21 unit tests in `src/unit_tests.zig` covering `ByteWriter` bounds/rollback, `skip_json_value`/`parse_json_string`, `parse_stop_field`/`StopList`, `parse_http_headers`/`verify_bearer_auth`/JSON numeric params/`valid_utf8_prefix_len`, `next_utf8`/`format_thinking_effort_text`/BPE heap+errors+chat template injection defense, `PrefixStore` layout overflow/disk round-trip/flag sync/checksum corruption/`flock`/budget eviction, `vision.base64_decode`/`vision.probe`/`safetensors.parse_dtype`, and BasinKV/DecodeCache/PrefixCache/speculative/DraftRing boundary math; verified via `zig build test` (21/21 pass in 13 ms Debug, 5 ms ReleaseFast).
   - **Where:** `build.zig`, `src/`
   - **Scope:** Fast, GPU-free unit tests covering `skip_json_value`, `parse_stop_field`, HTTP header/`Content-Length`/auth parsing, `ByteWriter` bounds, `tokenizer` edge cases (UTF-8, long pieces, special tokens), `PrefixStore` round-trip/corruption/budget eviction, and BasinKV/speculative boundary math.
 
-- [ ] **R44** `[Engineering]` **Modularize monolithic `src/engine.zig` (5,763 LOC)**
+- [x] **R44** `[Engineering]` **Modularize monolithic `src/engine.zig` (5,763 LOC)** — extracted `src/basin_kv.zig` (431 LOC), `src/prefix_cache.zig` (608 LOC), and `src/decode_cache.zig` (1,154 LOC) with explicit cross-feature invariant helpers (`partial_tail_copy`, `lookahead_elig_end`, `encode_slot`/`decode_slot`, `tail_usable_count`, `merge_contiguous_regions`, `should_admit_swap`, `select_persist_checkpoint`, `filter_snapshot_images`, `speculative_batch_fits`, `dspark_global_kv_spec_for`), shrinking `src/engine.zig` from 5,972 LOC to 4,084 LOC; verified via `zig build test` (Debug+ReleaseFast), `zig build -Doptimize=ReleaseFast -Dcuda-arch=89 -Dcuda-path=/opt/cuda`, and live GPU `generate --kv-basin --mtp 7` with CPU MoE + decode cache (`74.99 tok/s`, clean teardown).
   - **Where:** `src/engine.zig`
   - **Scope:** Split cohesive subsystems into dedicated modules (`src/decode_cache.zig`, `src/basin_kv.zig`, `src/prefix_cache.zig`) so cross-feature invariants (tail ring vs cold host, decode cache vs prefill stage, side shield vs snapshots) are explicit and testable.
 
-- [ ] **R45** `[Docs]` **Reconcile uncommitted doc mismatch for Inkblot routing prior path**
+- [x] **R45** `[Docs]` **Reconcile uncommitted doc mismatch for Inkblot routing prior path** — added `tools/decode-cache/inkblot-2-mini-routing-prior.bin`, documented both Inkblot and Inkling priors in `tools/decode-cache/README.md` and `README.md`, and aligned `README.md` and `USAGE_AND_RECOMMENDATIONS.txt` to `SQUID_DECODE_CACHE=tools/decode-cache/inkblot-2-mini-routing-prior.bin`; verified loading the repo-relative prior in live GPU run (`prior covers 64.8% of their routing`).
   - **Where:** `README.md:111` vs `USAGE_AND_RECOMMENDATIONS.txt:36`
   - **Problem:** `USAGE_AND_RECOMMENDATIONS.txt` points `SQUID_DECODE_CACHE` at `~/Work/models/inkblot-2-mini-routing-prior.bin` while `README.md` still points the Inkblot daily driver at `tools/decode-cache/inkling-2-mini-routing-prior.bin`.
 
-- [ ] **R46** `[Docs]` **Update or clearly label `deploy/squid5090.service` (still RTX 5090 defaults)**
+- [x] **R46** `[Docs]` **Update or clearly label `deploy/squid5090.service` (still RTX 5090 defaults)** — labeled `deploy/squid5090.service` explicitly as the upstream RTX 5090 (32 GB VRAM) unit pointing 8 GB users to `deploy/squid5090-8gb.service`, and created `deploy/squid5090-8gb.service` with the 8 GB daily-driver defaults (128K BasinKV + WHT-INT4 local SWA + AVX-512 CPU MoE + Inkblot routing prior + `--embed-host --mtp 7`).
   - **Where:** `deploy/squid5090.service`
   - **Problem:** Still configures `--ctx 524288 --kv q4 --ablation ...` from upstream RTX 5090 rather than 8 GB laptop defaults (or add a note / `deploy/squid5090-8gb.service`).

@@ -976,7 +976,7 @@ pub const Tokenizer = struct {
 
 // --- Exact o200k_base UTF-8 Lexer Helpers ---
 
-inline fn next_utf8(s: []const u8, pos: *usize) u32 {
+pub inline fn next_utf8(s: []const u8, pos: *usize) u32 {
     const c0: u32 = s[pos.*];
     pos.* += 1;
     if (c0 < 0x80) return c0;

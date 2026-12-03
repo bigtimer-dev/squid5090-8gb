@@ -409,6 +409,7 @@ pub fn read_fd_exact(fd: i32, bytes: []u8) bool {
 }
 
 pub fn print_stdout(comptime fmt: []const u8, args: anytype) void {
+    if (@import("builtin").is_test) return;
     var stack_buffer: [8192]u8 = undefined;
     var w = std.Io.Writer.fixed(&stack_buffer);
     w.print(fmt, args) catch {};

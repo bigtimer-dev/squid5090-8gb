@@ -99,22 +99,22 @@ This produces a single binary at `zig-out/bin/squid5090` (~30 s clean build).
      ~/Work/models/inkling-2-mini-uncensored-squid/draft_vocab_104k.bin
    ```
    `squid5090` auto-loads `draft_vocab_104k.bin` from the model directory when present (`SQUID_DRAFT_VOCAB=full` disables pruning).
-4. **Routing prior:** ready to use at [`tools/decode-cache/inkling-2-mini-routing-prior.bin`](tools/decode-cache/inkling-2-mini-routing-prior.bin) (or build your own with `SQUID_ROUTE_TRACE` and `tools/decode-cache/route_prior.py`).
+4. **Routing prior:** ready to use at [`tools/decode-cache/inkblot-2-mini-routing-prior.bin`](tools/decode-cache/inkblot-2-mini-routing-prior.bin) for `Ex0bit/Inkblot-2-mini` or [`tools/decode-cache/inkling-2-mini-routing-prior.bin`](tools/decode-cache/inkling-2-mini-routing-prior.bin) for base `Inkling-2-Mini` (or build your own with `SQUID_ROUTE_TRACE` and `tools/decode-cache/route_prior.py`).
 
 ### 4. Run the server
 
-**Recommended daily driver (128K BasinKV + WHT-INT4 local SWA, 20/48 VRAM banks + 96 Bank-B slots, ~91 tok/s @ 62K):**
+**Recommended daily driver (`Ex0bit/Inkblot-2-mini`, 128K BasinKV + WHT-INT4 local SWA, 20/48 VRAM banks + 96 Bank-B slots, ~91 tok/s @ 62K):**
 
 ```bash
 export SQUID_CPU_MOE=1 SQUID_CPU_MOE_GPU_SLOTS=1 SQUID_CPU_MOE_DOWN=kouter SQUID_CPU_MOE_L2PF=2 \
        SQUID_CPU_MOE_KEEPALIVE=20 SQUID_MOE_UP_PERSIST=1 SQUID_MOE_DOWN_PERSIST=1 SQUID_CTRL_SPLIT=1 \
-       SQUID_DECODE_CACHE=tools/decode-cache/inkling-2-mini-routing-prior.bin SQUID_DECODE_CACHE_LAYERS=host \
+       SQUID_DECODE_CACHE=tools/decode-cache/inkblot-2-mini-routing-prior.bin SQUID_DECODE_CACHE_LAYERS=host \
        SQUID_DECODE_CACHE_PCIE=2 SQUID_DECODE_CACHE_ADAPT=16,16,0.9,4,reset SQUID_DECODE_CACHE_TAIL=256 \
        SQUID_DECODE_CACHE_DEMOTE=300 SQUID_DECODE_CACHE_LAZY=1 \
        SQUID_LOCAL_KV=wht_q4 SQUID_DECODE_CACHE_N2=96
 
-./zig-out/bin/squid5090 serve ~/Work/models/inkling-2-mini-uncensored-squid \
-  --uncensor ~/Work/models/inkling-2-mini-uncensored-squid/uncensor.safetensors \
+./zig-out/bin/squid5090 serve ~/Work/models/inkblot-2-mini-uncensored-squid \
+  --uncensor ~/Work/models/inkblot-2-mini-uncensored-squid/uncensor.safetensors \
   --mode nvfp4 --embed-host --mtp 7 --ctx 131072 --kv-basin --host 127.0.0.1 --port 8080
 ```
 
