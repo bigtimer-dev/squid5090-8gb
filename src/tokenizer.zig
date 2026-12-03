@@ -73,17 +73,33 @@ const ByteLevelTable = struct {
 
 const byte_level_table: ByteLevelTable = ByteLevelTable.build();
 
+pub const EncodeError = error{
+    OutputBufferFull,
+    PieceTooLong,
+};
+
+pub const BpeHeapEntry = struct {
+    rank: u32,
+    pos: u32,
+};
+
 /// Reusable preallocated scratch workspace for zero-malloc BPE encoding.
 pub const TokenizerScratch = struct {
     codepoints: []u32,
     byte_offsets: []u32,
     bpe_ids: []i32,
+    bpe_prev: []u32,
+    bpe_next: []u32,
+    bpe_heap: []BpeHeapEntry,
 
     pub fn init() TokenizerScratch {
         return .{
             .codepoints = tiger.alloc_host_zeroed(u32, scratch_codepoints_max),
             .byte_offsets = tiger.alloc_host_zeroed(u32, scratch_codepoints_max + 1),
             .bpe_ids = tiger.alloc_host_zeroed(i32, encode_piece_max_bytes),
+            .bpe_prev = tiger.alloc_host_zeroed(u32, encode_piece_max_bytes),
+            .bpe_next = tiger.alloc_host_zeroed(u32, encode_piece_max_bytes),
+            .bpe_heap = tiger.alloc_host_zeroed(BpeHeapEntry, encode_piece_max_bytes * 3),
         };
     }
 
@@ -91,6 +107,9 @@ pub const TokenizerScratch = struct {
         tiger.free_host_slice(u32, self.codepoints);
         tiger.free_host_slice(u32, self.byte_offsets);
         tiger.free_host_slice(i32, self.bpe_ids);
+        tiger.free_host_slice(u32, self.bpe_prev);
+        tiger.free_host_slice(u32, self.bpe_next);
+        tiger.free_host_slice(BpeHeapEntry, self.bpe_heap);
     }
 };
 
@@ -108,12 +127,18 @@ pub const Tokenizer = struct {
     max_token_id: u32 = 0,
 
     // Cached Inkling-2-Mini special control token IDs
+    id_message_user: i32 = 200000,
     id_message_model: i32 = 200001,
-    id_thinking: i32 = 200008,
+    id_message_system: i32 = 200002,
+    id_message_tool: i32 = 200003,
     id_text: i32 = 200004,
-    id_tool_json: i32 = -1,
-    id_end_message: i32 = 200010,
+    id_content_image: i32 = 200005,
     id_eos: i32 = 200006,
+    id_thinking: i32 = 200008,
+    id_end_message: i32 = 200010,
+    id_content_xml: i32 = 200024,
+    id_tool_json: i32 = -1,
+    id_image_placeholder: i32 = 200054,
 
     pub fn load(self: *Tokenizer, model_directory: []const u8) bool {
         tiger.assert(model_directory.len > 0);
@@ -372,12 +397,18 @@ pub const Tokenizer = struct {
             self.special_tokens[sj] = cur;
         }
 
+        self.id_message_user = self.lookup_special("<|message_user|>", 200000);
         self.id_message_model = self.lookup_special("<|message_model|>", 200001);
-        self.id_thinking = self.lookup_special("<|content_thinking|>", 200008);
+        self.id_message_system = self.lookup_special("<|message_system|>", 200002);
+        self.id_message_tool = self.lookup_special("<|message_tool|>", 200003);
         self.id_text = self.lookup_special("<|content_text|>", 200004);
-        self.id_tool_json = self.lookup_special("<|content_invoke_tool_json|>", -1);
-        self.id_end_message = self.lookup_special("<|end_message|>", 200010);
+        self.id_content_image = self.lookup_special("<|content_image|>", 200005);
         self.id_eos = self.lookup_special("<|content_model_end_sampling|>", 200006);
+        self.id_thinking = self.lookup_special("<|content_thinking|>", 200008);
+        self.id_end_message = self.lookup_special("<|end_message|>", 200010);
+        self.id_content_xml = self.lookup_special("<|content_xml|>", 200024);
+        self.id_tool_json = self.lookup_special("<|content_invoke_tool_json|>", -1);
+        self.id_image_placeholder = self.lookup_special("<|unused_200054|>", 200054);
 
         const elapsed_ms: f64 = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - start_ns)) / 1_000_000.0;
         tiger.print_stdout(
@@ -407,18 +438,21 @@ pub const Tokenizer = struct {
     }
 
     /// Encode `text` into caller-provided `output_ids` using `scratch`. ZERO dynamic allocation!
+    /// Returns `error.OutputBufferFull` if `output_ids` cannot fit all encoded tokens, or
+    /// `error.PieceTooLong` if a single unbroken pretokenizer piece exceeds `encode_piece_max_bytes`.
     pub fn encode_into(
         self: *const Tokenizer,
         text: []const u8,
         parse_special: bool,
         scratch: *TokenizerScratch,
         output_ids: []i32,
-    ) usize {
+    ) EncodeError!usize {
         tiger.assert(self.byte_arena.len > 0);
-        tiger.assert(output_ids.len > 0);
+        if (text.len == 0) return 0;
+        if (output_ids.len == 0) return error.OutputBufferFull;
         var out_len: usize = 0;
         if (!parse_special or self.special_count == 0) {
-            self.pretokenize_and_encode(text, scratch, output_ids, &out_len);
+            try self.pretokenize_and_encode(text, scratch, output_ids, &out_len);
             return out_len;
         }
 
@@ -443,9 +477,9 @@ pub const Tokenizer = struct {
             }
             if (matched_id >= 0) {
                 if (cand > seg_start) {
-                    self.pretokenize_and_encode(text[seg_start..cand], scratch, output_ids, &out_len);
+                    try self.pretokenize_and_encode(text[seg_start..cand], scratch, output_ids, &out_len);
                 }
-                tiger.assert(out_len < output_ids.len);
+                if (out_len >= output_ids.len) return error.OutputBufferFull;
                 output_ids[out_len] = matched_id;
                 out_len += 1;
                 pos = cand + matched_len;
@@ -455,25 +489,14 @@ pub const Tokenizer = struct {
             }
         }
         if (seg_start < text.len) {
-            self.pretokenize_and_encode(text[seg_start..], scratch, output_ids, &out_len);
+            try self.pretokenize_and_encode(text[seg_start..], scratch, output_ids, &out_len);
         }
         return out_len;
     }
 
-    /// Render a single user prompt with Inkling-2-Mini chat template into `writer`.
-    pub fn render_single_user_prompt(
-        writer: *tiger.ByteWriter,
-        prompt_text: []const u8,
-        effort: []const u8,
-    ) void {
-        tiger.assert(writer.buffer.len > 0);
-        emit_thinking_effort(writer, effort);
-        writer.append_slice("<|message_user|><|content_text|>");
-        writer.append_slice(prompt_text);
-        writer.append_slice("<|end_message|>");
-    }
-
-    pub fn emit_thinking_effort(writer: *tiger.ByteWriter, effort: []const u8) void {
+    /// Format normalized thinking effort text ("Thinking effort level: <value>") safely into `out_buf`.
+    /// Rejects NaN/Inf and clamps numeric values to `[0.0, 0.99]`.
+    pub fn format_thinking_effort_text(effort: []const u8, out_buf: []u8) []const u8 {
         var num: f64 = 0.0;
         if (effort.len > 0) {
             if (std.mem.eql(u8, effort, "none")) {
@@ -492,11 +515,15 @@ pub const Tokenizer = struct {
                 num = std.fmt.parseFloat(f64, effort) catch 0.0;
             }
         }
-        if (num < 0.0) num = 0.0;
-        if (num > 0.99) num = 0.99;
-        writer.append_slice("<|message_system|><|content_text|>Thinking effort level: ");
+        if (!std.math.isFinite(num) or !(num >= 0.0)) {
+            num = 0.0;
+        } else if (num > 0.99) {
+            num = 0.99;
+        }
+        var bw = tiger.ByteWriter.init(out_buf);
+        _ = bw.try_append_slice("Thinking effort level: ");
         if (num == 0.0) {
-            writer.append_slice("0");
+            _ = bw.try_append_slice("0");
         } else {
             // Trim trailing zeros to match C++ `%.6g` formatting
             var tmp: [32]u8 = undefined;
@@ -506,9 +533,66 @@ pub const Tokenizer = struct {
                 while (end > 1 and formatted[end - 1] == '0') end -= 1;
                 if (end > 1 and formatted[end - 1] == '.') end -= 1;
             }
-            writer.append_slice(formatted[0..end]);
+            _ = bw.try_append_slice(formatted[0..end]);
         }
-        writer.append_slice("<|end_message|>");
+        return bw.slice();
+    }
+
+    /// Encode a single user prompt with Inkling-2-Mini chat template directly into `output_ids`,
+    /// emitting control token IDs directly and encoding `prompt_text` with `parse_special = false`.
+    pub fn encode_single_user_prompt(
+        self: *const Tokenizer,
+        prompt_text: []const u8,
+        effort: []const u8,
+        scratch: *TokenizerScratch,
+        output_ids: []i32,
+    ) EncodeError!usize {
+        var out_len: usize = 0;
+        if (out_len + 2 > output_ids.len) return error.OutputBufferFull;
+        output_ids[out_len] = self.id_message_system;
+        out_len += 1;
+        output_ids[out_len] = self.id_text;
+        out_len += 1;
+
+        var eff_buf: [64]u8 = undefined;
+        const eff_text = format_thinking_effort_text(effort, &eff_buf);
+        out_len += try self.encode_into(eff_text, false, scratch, output_ids[out_len..]);
+
+        if (out_len + 3 > output_ids.len) return error.OutputBufferFull;
+        output_ids[out_len] = self.id_end_message;
+        out_len += 1;
+        output_ids[out_len] = self.id_message_user;
+        out_len += 1;
+        output_ids[out_len] = self.id_text;
+        out_len += 1;
+
+        out_len += try self.encode_into(prompt_text, false, scratch, output_ids[out_len..]);
+
+        if (out_len >= output_ids.len) return error.OutputBufferFull;
+        output_ids[out_len] = self.id_end_message;
+        out_len += 1;
+        return out_len;
+    }
+
+    /// Render a single user prompt with Inkling-2-Mini chat template into `writer`.
+    pub fn render_single_user_prompt(
+        writer: *tiger.ByteWriter,
+        prompt_text: []const u8,
+        effort: []const u8,
+    ) bool {
+        tiger.assert(writer.buffer.len > 0);
+        if (!emit_thinking_effort(writer, effort)) return false;
+        if (!writer.try_append_slice("<|message_user|><|content_text|>")) return false;
+        if (!writer.try_append_slice(prompt_text)) return false;
+        return writer.try_append_slice("<|end_message|>");
+    }
+
+    pub fn emit_thinking_effort(writer: *tiger.ByteWriter, effort: []const u8) bool {
+        var eff_buf: [64]u8 = undefined;
+        const eff_text = format_thinking_effort_text(effort, &eff_buf);
+        if (!writer.try_append_slice("<|message_system|><|content_text|>")) return false;
+        if (!writer.try_append_slice(eff_text)) return false;
+        return writer.try_append_slice("<|end_message|>");
     }
 
     fn store_arena_bytes(self: *Tokenizer, bytes: []const u8) u32 {
@@ -609,23 +693,140 @@ pub const Tokenizer = struct {
         return fallback;
     }
 
+    inline fn bpe_heap_less(a: BpeHeapEntry, b: BpeHeapEntry) bool {
+        return a.rank < b.rank or (a.rank == b.rank and a.pos < b.pos);
+    }
+
+    inline fn bpe_heap_push(heap: []BpeHeapEntry, heap_len: *usize, entry: BpeHeapEntry) void {
+        tiger.assert(heap_len.* < heap.len);
+        var idx: usize = heap_len.*;
+        heap[idx] = entry;
+        heap_len.* = idx + 1;
+        while (idx > 0) {
+            const parent: usize = (idx - 1) >> 1;
+            if (!bpe_heap_less(heap[idx], heap[parent])) break;
+            const tmp = heap[idx];
+            heap[idx] = heap[parent];
+            heap[parent] = tmp;
+            idx = parent;
+        }
+    }
+
+    inline fn bpe_heap_pop(heap: []BpeHeapEntry, heap_len: *usize) BpeHeapEntry {
+        tiger.assert(heap_len.* > 0);
+        const top = heap[0];
+        heap_len.* -= 1;
+        const n = heap_len.*;
+        if (n > 0) {
+            heap[0] = heap[n];
+            var idx: usize = 0;
+            while (true) {
+                const left: usize = (idx << 1) + 1;
+                if (left >= n) break;
+                const right: usize = left + 1;
+                var smallest: usize = left;
+                if (right < n and bpe_heap_less(heap[right], heap[left])) {
+                    smallest = right;
+                }
+                if (!bpe_heap_less(heap[smallest], heap[idx])) break;
+                const tmp = heap[idx];
+                heap[idx] = heap[smallest];
+                heap[smallest] = tmp;
+                idx = smallest;
+            }
+        }
+        return top;
+    }
+
+    fn encode_bpe_piece_heap(
+        self: *const Tokenizer,
+        piece: []const u8,
+        scratch: *TokenizerScratch,
+        output_ids: []i32,
+        out_len: *usize,
+    ) EncodeError!void {
+        const bpe_none: u32 = std.math.maxInt(u32);
+        const n: usize = piece.len;
+        const ids = scratch.bpe_ids;
+        const prev = scratch.bpe_prev;
+        const next = scratch.bpe_next;
+        const heap = scratch.bpe_heap;
+
+        for (piece, 0..) |byte, idx| {
+            ids[idx] = self.byte_to_id[byte];
+            prev[idx] = if (idx == 0) bpe_none else @intCast(idx - 1);
+            next[idx] = if (idx + 1 < n) @intCast(idx + 1) else bpe_none;
+        }
+
+        var heap_len: usize = 0;
+        var i: usize = 0;
+        while (i + 1 < n) : (i += 1) {
+            const pair_key: u64 = (@as(u64, @as(u32, @intCast(ids[i]))) << 32) | @as(u64, @as(u32, @intCast(ids[i + 1])));
+            if (self.lookup_merge(pair_key)) |entry| {
+                bpe_heap_push(heap, &heap_len, .{ .rank = entry.rank, .pos = @intCast(i) });
+            }
+        }
+
+        while (heap_len > 0) {
+            const top = bpe_heap_pop(heap, &heap_len);
+            const left: u32 = top.pos;
+            if (ids[left] < 0) continue;
+            const right: u32 = next[left];
+            if (right == bpe_none or ids[right] < 0) continue;
+
+            const pair_key: u64 = (@as(u64, @as(u32, @intCast(ids[left]))) << 32) | @as(u64, @as(u32, @intCast(ids[right])));
+            const entry = self.lookup_merge(pair_key) orelse continue;
+            if (entry.rank != top.rank) continue;
+
+            ids[left] = entry.merged_id;
+            ids[right] = -1;
+            const rr: u32 = next[right];
+            next[left] = rr;
+            if (rr != bpe_none) prev[rr] = left;
+
+            const ll: u32 = prev[left];
+            if (ll != bpe_none and ids[ll] >= 0) {
+                const pk: u64 = (@as(u64, @as(u32, @intCast(ids[ll]))) << 32) | @as(u64, @as(u32, @intCast(ids[left])));
+                if (self.lookup_merge(pk)) |e| {
+                    bpe_heap_push(heap, &heap_len, .{ .rank = e.rank, .pos = ll });
+                }
+            }
+            if (rr != bpe_none and ids[rr] >= 0) {
+                const pk: u64 = (@as(u64, @as(u32, @intCast(ids[left]))) << 32) | @as(u64, @as(u32, @intCast(ids[rr])));
+                if (self.lookup_merge(pk)) |e| {
+                    bpe_heap_push(heap, &heap_len, .{ .rank = e.rank, .pos = left });
+                }
+            }
+        }
+
+        var cur: u32 = 0;
+        while (cur != bpe_none) {
+            if (out_len.* >= output_ids.len) return error.OutputBufferFull;
+            output_ids[out_len.*] = ids[cur];
+            out_len.* += 1;
+            cur = next[cur];
+        }
+    }
+
     fn encode_bpe_piece(
         self: *const Tokenizer,
         piece: []const u8,
         scratch: *TokenizerScratch,
         output_ids: []i32,
         out_len: *usize,
-    ) void {
+    ) EncodeError!void {
         if (piece.len == 0) return;
         if (piece.len == 1) {
-            tiger.assert(out_len.* < output_ids.len);
+            if (out_len.* >= output_ids.len) return error.OutputBufferFull;
             output_ids[out_len.*] = self.byte_to_id[piece[0]];
             out_len.* += 1;
             return;
         }
-        // Fast path: check if entire piece is directly in vocab (Wait: BPE merges can differ from direct lookup
-        // only if an intermediate merge didn't exist; in o200k_base we run exact merge loop for 100% parity!)
-        tiger.assert(piece.len <= scratch.bpe_ids.len);
+        if (piece.len > scratch.bpe_ids.len) return error.PieceTooLong;
+        if (piece.len > 128) {
+            return self.encode_bpe_piece_heap(piece, scratch, output_ids, out_len);
+        }
+
         var ids_len: usize = piece.len;
         for (piece, 0..) |byte, idx| {
             scratch.bpe_ids[idx] = self.byte_to_id[byte];
@@ -670,7 +871,7 @@ pub const Tokenizer = struct {
             ids_len = write_idx;
         }
 
-        tiger.assert(out_len.* + ids_len <= output_ids.len);
+        if (ids_len > output_ids.len - out_len.*) return error.OutputBufferFull;
         @memcpy(output_ids[out_len.* .. out_len.* + ids_len], ids[0..ids_len]);
         out_len.* += ids_len;
     }
@@ -681,68 +882,79 @@ pub const Tokenizer = struct {
         scratch: *TokenizerScratch,
         output_ids: []i32,
         out_len: *usize,
-    ) void {
+    ) EncodeError!void {
         if (text.len == 0) return;
-        tiger.assert(text.len <= scratch.codepoints.len);
 
-        var cp_count: usize = 0;
-        var bp: usize = 0;
-        while (bp < text.len) {
+        var base: usize = 0;
+        while (base < text.len) {
+            const rem = text[base..];
+            var cp_count: usize = 0;
+            var bp: usize = 0;
+            while (bp < rem.len and cp_count < scratch.codepoints.len) {
+                scratch.byte_offsets[cp_count] = @intCast(bp);
+                scratch.codepoints[cp_count] = next_utf8(rem, &bp);
+                cp_count += 1;
+            }
             scratch.byte_offsets[cp_count] = @intCast(bp);
-            scratch.codepoints[cp_count] = next_utf8(text, &bp);
-            cp_count += 1;
-        }
-        scratch.byte_offsets[cp_count] = @intCast(text.len);
+            const more_after: bool = (base + bp < text.len);
 
-        const cps = scratch.codepoints[0..cp_count];
-        const offs = scratch.byte_offsets[0 .. cp_count + 1];
-        var i: usize = 0;
-        var iter: usize = 0;
-        while (i < cp_count and iter <= cp_count) : (iter += 1) {
-            var end: usize = i;
-            const m1 = try_branch1(cps, i);
-            if (m1 > i) {
-                end = m1;
-            } else {
-                const m2 = try_branch2(cps, i);
-                if (m2 > i) {
-                    end = m2;
-                } else if (cp_is_digit(cps[i])) {
-                    end = i + 1;
-                    if (end < cp_count and cp_is_digit(cps[end])) end += 1;
-                    if (end < cp_count and cp_is_digit(cps[end])) end += 1;
+            const cps = scratch.codepoints[0..cp_count];
+            const offs = scratch.byte_offsets[0 .. cp_count + 1];
+            var i: usize = 0;
+            var iter: usize = 0;
+            while (i < cp_count and iter <= cp_count) : (iter += 1) {
+                var end: usize = i;
+                const m1 = try_branch1(cps, i);
+                if (m1 > i) {
+                    end = m1;
                 } else {
-                    var j: usize = i;
-                    if (cps[j] == ' ' and j + 1 < cp_count and !cp_is_space(cps[j + 1]) and !cp_is_letter(cps[j + 1]) and !cp_is_digit(cps[j + 1])) {
-                        j += 1;
-                    }
-                    if (!cp_is_space(cps[j]) and !cp_is_letter(cps[j]) and !cp_is_digit(cps[j])) {
-                        while (j < cp_count and !cp_is_space(cps[j]) and !cp_is_letter(cps[j]) and !cp_is_digit(cps[j])) : (j += 1) {}
-                        while (j < cp_count and (cps[j] == '\r' or cps[j] == '\n' or cps[j] == '/')) : (j += 1) {}
-                        end = j;
-                    } else if (cp_is_space(cps[i])) {
-                        var ws_end: usize = i;
-                        var last_nl: usize = std.math.maxInt(usize);
-                        while (ws_end < cp_count and cp_is_space(cps[ws_end])) : (ws_end += 1) {
-                            if (cp_is_newline(cps[ws_end])) last_nl = ws_end;
+                    const m2 = try_branch2(cps, i);
+                    if (m2 > i) {
+                        end = m2;
+                    } else if (cp_is_digit(cps[i])) {
+                        end = i + 1;
+                        if (end < cp_count and cp_is_digit(cps[end])) end += 1;
+                        if (end < cp_count and cp_is_digit(cps[end])) end += 1;
+                    } else {
+                        var j: usize = i;
+                        if (cps[j] == ' ' and j + 1 < cp_count and !cp_is_space(cps[j + 1]) and !cp_is_letter(cps[j + 1]) and !cp_is_digit(cps[j + 1])) {
+                            j += 1;
                         }
-                        if (last_nl != std.math.maxInt(usize)) {
-                            end = last_nl + 1;
-                        } else if (ws_end == cp_count) {
-                            end = ws_end;
-                        } else if (ws_end - i > 1) {
-                            end = ws_end - 1;
+                        if (!cp_is_space(cps[j]) and !cp_is_letter(cps[j]) and !cp_is_digit(cps[j])) {
+                            while (j < cp_count and !cp_is_space(cps[j]) and !cp_is_letter(cps[j]) and !cp_is_digit(cps[j])) : (j += 1) {}
+                            while (j < cp_count and (cps[j] == '\r' or cps[j] == '\n' or cps[j] == '/')) : (j += 1) {}
+                            end = j;
+                        } else if (cp_is_space(cps[i])) {
+                            var ws_end: usize = i;
+                            var last_nl: usize = std.math.maxInt(usize);
+                            while (ws_end < cp_count and cp_is_space(cps[ws_end])) : (ws_end += 1) {
+                                if (cp_is_newline(cps[ws_end])) last_nl = ws_end;
+                            }
+                            if (last_nl != std.math.maxInt(usize)) {
+                                end = last_nl + 1;
+                            } else if (ws_end == cp_count) {
+                                end = ws_end;
+                            } else if (ws_end - i > 1) {
+                                end = ws_end - 1;
+                            } else {
+                                end = i + 1;
+                            }
                         } else {
                             end = i + 1;
                         }
-                    } else {
-                        end = i + 1;
                     }
                 }
+                tiger.assert(end > i and end <= cp_count);
+                // If this piece touched the end of a partial chunk and there's more text after,
+                // defer it to the next chunk so token boundaries are preserved across chunks.
+                if (more_after and end == cp_count and i > 0) {
+                    break;
+                }
+                try self.encode_bpe_piece(rem[offs[i]..offs[end]], scratch, output_ids, out_len);
+                i = end;
             }
-            tiger.assert(end > i and end <= cp_count);
-            self.encode_bpe_piece(text[offs[i]..offs[end]], scratch, output_ids, out_len);
-            i = end;
+            tiger.assert(offs[i] > 0);
+            base += offs[i];
         }
     }
 };
@@ -1061,7 +1273,7 @@ pub fn skip_json_value(data: []const u8, pos: *usize) void {
         while (pos.* < data.len) {
             const c = data[pos.*];
             if (c == '\\') {
-                pos.* += 2;
+                pos.* += @min(2, data.len - pos.*);
                 continue;
             }
             pos.* += 1;
@@ -1078,7 +1290,7 @@ pub fn skip_json_value(data: []const u8, pos: *usize) void {
                 while (pos.* < data.len) {
                     const sc = data[pos.*];
                     if (sc == '\\') {
-                        pos.* += 2;
+                        pos.* += @min(2, data.len - pos.*);
                         continue;
                     }
                     pos.* += 1;
