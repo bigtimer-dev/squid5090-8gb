@@ -1964,6 +1964,7 @@ pub const ImageCollector = struct {
     refs: []vision_mod.ImageRef,
     used: usize = 0,
     count: usize = 0,
+    total_pixels: u64 = 0,
     err: ?[]const u8 = null,
 
     fn fail(self: *ImageCollector, msg: []const u8) void {
@@ -1978,6 +1979,10 @@ pub const ImageCollector = struct {
             self.fail("This server was started without image support");
             return false;
         };
+        if (vis.max_tokens == 0) {
+            self.fail("This server has insufficient scratch memory for images");
+            return false;
+        }
         var raw: ?[]const u8 = extract_raw_field(part_obj, "image_url");
         if (raw) |obj| {
             if (obj.len > 0 and obj[0] == '{') raw = extract_raw_field(obj, "url");
@@ -2027,6 +2032,11 @@ pub const ImageCollector = struct {
                 return false;
             },
             .ok => |d| {
+                const img_pixels: u64 = @as(u64, d.w) * @as(u64, d.h);
+                if (img_pixels > vision_mod.request_pixels_max - self.total_pixels) {
+                    self.fail("Total image pixels in one request exceed the 64 MP limit");
+                    return false;
+                }
                 const pl = vision_mod.plan(d.w, d.h, vis.max_tokens);
                 self.refs[self.count] = .{
                     .hash = std.hash.Wyhash.hash(0x5157_1d00, bytes),
@@ -2041,6 +2051,7 @@ pub const ImageCollector = struct {
                 };
                 self.count += 1;
                 self.used += n;
+                self.total_pixels += img_pixels;
                 return true;
             },
         }

@@ -15,10 +15,10 @@ Generated from the `8gb-port` full-codebase audit (`00b8e6c`).
 | **Phase 1** | Critical Correctness, Corruption, Hangs & Races (Engine / CUDA / CPU MoE) | 7 / 7 |
 | **Phase 2** | High-Severity Engine, CUDA & CPU MoE Bugs | 10 / 10 |
 | **Phase 3** | HTTP/SSE Server & Tokenizer Crashes, Security & Parsing | 9 / 9 |
-| **Phase 4** | PrefixStore Persistence & Vision Pipeline Hardening | 0 / 5 |
+| **Phase 4** | PrefixStore Persistence & Vision Pipeline Hardening | 5 / 5 |
 | **Phase 5** | Medium / Low Correctness, Precision & Portability Fixes | 0 / 11 |
 | **Phase 6** | Automated Tests, Refactoring & Doc Sync | 0 / 4 |
-| **Total** | | **26 / 46** |
+| **Total** | | **31 / 46** |
 
 ---
 
@@ -192,31 +192,31 @@ Generated from the `8gb-port` full-codebase audit (`00b8e6c`).
 
 ## Phase 4 — PrefixStore Persistence & Vision Pipeline Hardening
 
-- [ ] **R27** `[High]` **`PrefixStore`: file locking, `fsync` crash-atomicity, payload checksum, and `0o600`/`0o700` permissions**
+- [x] **R27** `[High]` **`PrefixStore`: file locking, `fsync` crash-atomicity, payload checksum, and `0o600`/`0o700` permissions** — fixed in `src/tiger.zig` (added `O_DIRECTORY`, `LOCK_EX`/`LOCK_NB`, `fsync`, `flock`, `getpid`) and `src/prefix_store.zig` (exclusive non-blocking `flock` on `prefix_store.lock` with RAM-only fallback, PID-qualified `.sqkv.<pid>.tmp` + `getdents64` stale-tmp cleanup, `fsync(fd)` before `close`/`rename` + `fsync(dir_fd)` after `rename`/`unlink`, 64-bit Wyhash `payload_hash` in `FileHeader` verified on reload, `0o700` dirs / `0o600` files, and `O_DIRECTORY` check on `EEXIST`); verified via Debug+ReleaseFast unit tests (dir `0o700`, lock/slot `0o600`, `flock` contention -> RAM-only, non-dir `EEXIST` rejection, stale tmp cleanup, and 1-byte payload flip -> rejected & unlinked cleanly) and live server run.
   - **Where:** `src/prefix_store.zig:22-34,211-218,612-680,682-784,813-818`
   - **Problem:** Concurrent instances clobber shared `slot_XX.sqkv.tmp`; missing `fsync(fd)` + `fsync(dir_fd)` before/after `rename`; no payload checksum on hundreds of MB of KV copied straight to VRAM; plaintext prompt tokens written `0o644` in `0o755` dir; `ensure_dir_recursive` ignores non-dir `EEXIST`.
   - **Fix:** Acquire `flock` on a directory lockfile (and PID-qualify `.tmp`), `fsync` file + parent dir, store/verify a 64-bit Wyhash/XXH3 payload checksum in `FileHeader.reserved`, create dirs `0o700` and files `0o600`, and verify `S_ISDIR`.
   - **Verify:** Flip 1 byte in a saved `.sqkv` payload and confirm `PrefixStore` rejects it cleanly on reload.
 
-- [ ] **R28** `[High]` **`PrefixStore`: header overflow, missing reload checks (`image_count`, `flags`), and LRU epoch clamping**
+- [x] **R28** `[High]` **`PrefixStore`: header overflow, missing reload checks (`image_count`, `flags`), and LRU epoch clamping** — fixed in `src/prefix_store.zig` (saturating env budget multiply, validate header fields before checked `compute_file_layout` arithmetic, verify `image_count`, `flag_use_mtp`, unknown flag bits, `payload_hash`, and exact file size on reload, validate `ri.tokens > 0 and ri.start + ri.tokens <= hdr.token_count`, clamp `last_used_epoch` to `[0, now]` and normalize `last_used_seq` / `access_seq` to `1..loaded_count`); verified via Debug+ReleaseFast unit tests (maxInt header overflow, OOB `StoredImage`, post-scan `flag_use_mtp`/`image_count` tampering, extreme future/negative epochs, and huge `SQUID_PREFIX_CACHE_RAM_MB`).
   - **Where:** `src/prefix_store.zig:121,125,671-680,712-759`
   - **Problem:** `expected_file_bytes` adds untrusted `u64` fields *before* `if (!valid_hdr)`; `read_slot_payload_from_disk` skips checking `hdr.image_count == slot.image_count` and `flag_use_mtp`; `StoredImage` bounds aren't validated; `access_seq` trusts disk `last_used_epoch`.
   - **Fix:** Check `valid_hdr` first with checked/saturating arithmetic, validate `image_count`, `flag_use_mtp`, and `ri.start + ri.tokens <= hdr.token_count`, and normalize `access_seq` on load.
   - **Verify:** Fuzz/unit-test `scan_disk_slots` and `read_slot_payload_from_disk` with truncated/corrupted headers.
 
-- [ ] **R29** `[High]` **`PrefixStore`: budget enforcement & victim preservation on OOM**
+- [x] **R29** `[High]` **`PrefixStore`: budget enforcement & victim preservation on OOM** — fixed in `src/prefix_store.zig` and `src/engine.zig` (`begin_save` checks pinned budgets and allocates both payload and token buffers via `SaveReservation` before touching any victim; `commit_save` evicts RAM/disk, re-checks budgets after eviction, writes disk atomically before replacing victim, and preserves victim intact on OOM/blocked budgets/disk-write failure; `acquire_payload` re-checks RAM budget after eviction; `scan_disk_slots` enforces `disk_budget_bytes` after load); verified via Debug+ReleaseFast unit tests (occupied-victim OOM on both payload and token allocs, pinned slot RAM->disk fallback and full-block skip, and reduced `SQUID_PREFIX_CACHE_DISK_MB=1` eviction on reload).
   - **Where:** `src/prefix_store.zig:349-365,433-440,486-500,552-610,780`
   - **Problem:** `begin_save` unlinks the victim's disk file *before* new allocations succeed; eviction loops don't re-check budget after early `break`; `scan_disk_slots` never enforces `disk_budget_bytes`.
   - **Fix:** Allocate new RAM/token buffers before dropping victim; re-check budget after eviction (falling back to disk-only / skipping save if pinned slots block eviction); enforce `disk_budget_bytes` after scan.
   - **Verify:** Unit-test budget limits with pinned slots and simulated OOM.
 
-- [ ] **R30** `[High]` **`cpu/image_decode.c`: WebP dimension verification / single-buffer decode, probe-decode parity, and DoS limits**
+- [x] **R30** `[High]` **`cpu/image_decode.c`: WebP dimension verification / single-buffer decode, probe-decode parity, and DoS limits** — fixed in `cpu/image_decode.c` (`WebPGetFeatures` animation rejection + single-buffer `WebPDecoderConfig` decode with strict output dimension parity, TurboJPEG 3/2.x CMYK/YCCK + non-8-bit + 64-scan progressive limit in both probe and decode, PNG dimension parity), `src/vision.zig` (`request_pixels_max = 64 MP`), and `src/server.zig` (per-request total pixel cap in `ImageCollector`); verified via ASan+UBSan C unit tests (valid PNG/JPEG/progressive/opaque+alpha WebP + rejected animated WebP, CMYK JPEG, >64-scan progressive JPEG, oversized PNGs) and live `squid5090 serve` (`stream: true` -> HTTP `400` JSON before SSE start on all invalid cases, HTTP `200` SSE on valid PNG).
   - **Where:** `cpu/image_decode.c:13-14,55-65,73-75,95-112`
   - **Problem:** `WebPDecodeRGBA` double-allocates (up to 448 MiB peak) and doesn't verify decoded `*w/*h` against probed `pixels`; animated WebP and CMYK JPEGs pass `squid_image_probe` and fail after SSE headers are sent; no progressive JPEG scan limit; 64 MP × 64 images/request allows large RAM/CPU spikes.
   - **Fix:** Use `WebPGetFeatures` (reject `has_animation`) and `WebPDecodeRGBAInto`, reject/convert CMYK JPEGs in probe, set `TJFLAG_LIMITSCANS` (or TurboJPEG 3 `TJPARAM_SCANLIMIT`), and cap per-request total decoded pixels.
   - **Verify:** Test animated WebP, CMYK JPEG, progressive JPEG, and oversized PNG -> rejected cleanly with HTTP `400` before SSE start.
 
-- [ ] **R31** `[High]` **`src/vision.zig`: `deinit()` leak, stale slot metadata on realloc failure, dtype check, and `.?` unwraps**
+- [x] **R31** `[High]` **`src/vision.zig`: `deinit()` leak, stale slot metadata on realloc failure, dtype check, and `.?` unwraps** — fixed in `src/safetensors.zig` (parsed/stored `DType` in `TensorInfo`), `src/vision.zig` (added idempotent `Vision.deinit()`, cleared slot metadata before realloc in `take_slot`, allowed `fit == 0` -> `max_tokens = 0` cleanly, validated `info.dtype == .bf16` in `Loader.bf16`, removed all unchecked `.?` unwraps), `src/engine.zig` (`Engine.deinit()` calls `vision.deinit()`), and `src/main.zig` (hoisted `vision` lifetime above `defer engine.deinit()` and added `vision_test` cleanup + `max_tokens == 0` check); verified via Zig unit tests (`DType` parsing, `fit == 0`, pinned-alloc leak count -> 0 on `deinit()`), GPU `vision-test` (PNG/WebP/progressive JPEG + `SQUID_VISION_SCRATCH_MB=1` -> clean exit 1), and live server `SIGTERM` teardown (`rc=0`).
   - **Where:** `src/vision.zig:179-202,243-256,377,459-473,614`
   - **Problem:** No `Vision.deinit()` (~610 MiB pinned host RAM leaked); `take_slot` leaves stale metadata on failed realloc; `fit` stays `1` if scratch cannot hold 1 token; `Loader.bf16` doesn't validate dtype; unchecked `.?` at lines 377 and 614.
   - **Fix:** Add `Vision.deinit()` called from `Engine.deinit()`, clear slot metadata on realloc failure, reject `max_tokens == 0`, record/check tensor dtype in `safetensors.zig`, and remove unchecked `.?`.

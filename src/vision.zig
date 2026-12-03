@@ -19,6 +19,7 @@ pub const embed_dim: usize = 2304;
 pub const placeholder_token: i32 = 200054; // <|unused_200054|>
 pub const content_image_token: i32 = 200005; // <|content_image|>
 pub const images_per_request_max: usize = 64;
+pub const request_pixels_max: u64 = 64 * 1024 * 1024;
 pub const max_tokens_default: u32 = 1600;
 
 const vd: usize = 1024;
@@ -191,14 +192,41 @@ pub const Vision = struct {
     cache_hits: u64 = 0,
 
     pub fn init(self: *Vision, model_dir: []const u8, scratch_bytes: u64) void {
+        self.* = .{};
         self.model_dir = model_dir;
         var mt: u32 = max_tokens_default;
         if (tiger.getenv("SQUID_IMAGE_MAX_TOKENS")) |v| mt = std.fmt.parseInt(u32, std.mem.span(v), 10) catch mt;
         // the prefill buffers bound the rows the encoder can hold
-        var fit: u32 = 1;
+        var fit: u32 = 0;
         while (fit < 16384 and cuda.squid_vision_scratch_bytes(@intCast(4 * (fit + 1) + 1)) <= scratch_bytes) fit += 1;
+        if (fit == 0) {
+            self.max_tokens = 0;
+            self.load_failed = true;
+            tiger.print_stdout("[vision] prefill scratch ({d} MiB) cannot hold 1 image token; images off\n", .{scratch_bytes >> 20});
+            return;
+        }
         self.max_tokens = @max(1, @min(mt, fit));
         tiger.print_stdout("[vision] images on: up to {d} tokens each (SQUID_IMAGE_MAX_TOKENS; the prefill buffers fit {d}); encoder weights load on the first image\n", .{ self.max_tokens, fit });
+    }
+
+    pub fn deinit(self: *Vision) void {
+        for (&self.cache) |*e| {
+            if (e.data) |p| _ = cuda.squid_cuda_free_host(@ptrCast(p));
+            e.* = .{};
+        }
+        if (self.dbg) |p| {
+            _ = cuda.squid_cuda_free_host(@ptrCast(p));
+            self.dbg = null;
+        }
+        if (self.stage) |p| {
+            _ = cuda.squid_cuda_free_host(@ptrCast(p));
+            self.stage = null;
+        }
+        if (self.host) |p| {
+            _ = cuda.squid_cuda_free_host(@ptrCast(p));
+            self.host = null;
+        }
+        self.* = .{};
     }
 
     /// A new request: the cache entries it uses stay put while it runs.
@@ -209,11 +237,13 @@ pub const Vision = struct {
 
     fn lookup(self: *Vision, hash: u64, tokens: u32) ?[*]const f32 {
         for (&self.cache) |*e| {
-            if (e.data != null and e.tokens == tokens and e.hash == hash and e.tokens > 0) {
-                self.clock += 1;
-                e.stamp = self.clock;
-                e.request = self.request;
-                return e.data.?;
+            if (e.data) |p| {
+                if (e.tokens == tokens and e.hash == hash and e.tokens > 0) {
+                    self.clock += 1;
+                    e.stamp = self.clock;
+                    e.request = self.request;
+                    return p;
+                }
             }
         }
         return null;
@@ -237,22 +267,32 @@ pub const Vision = struct {
                 if (victim == null) victim = e;
                 continue;
             }
-            if (victim == null or victim.?.data == null or e.stamp < victim.?.stamp) victim = e;
+            if (victim) |v| {
+                if (v.data == null or e.stamp < v.stamp) victim = e;
+            } else {
+                victim = e;
+            }
         }
         const e = victim orelse return null;
-        if (e.data != null and e.cap < tokens) {
-            _ = cuda.squid_cuda_free_host(@ptrCast(e.data.?));
-            e.data = null;
-            e.cap = 0;
+        // Clear metadata up front so a failed reallocation never leaves stale hash/tokens/stamp/request.
+        e.hash = 0;
+        e.tokens = 0;
+        e.stamp = 0;
+        e.request = 0;
+        if (e.data) |old_ptr| {
+            if (e.cap < tokens) {
+                _ = cuda.squid_cuda_free_host(@ptrCast(old_ptr));
+                e.data = null;
+                e.cap = 0;
+            }
         }
         if (e.data == null) {
             var p: ?*anyopaque = null;
-            if (cuda.squid_cuda_malloc_host_pinned(&p, @as(usize, tokens) * embed_dim * 4, 0) != 0 or p == null) return null;
-            e.data = @ptrCast(@alignCast(p.?));
+            if (cuda.squid_cuda_malloc_host_pinned(&p, @as(usize, tokens) * embed_dim * 4, 0) != 0) return null;
+            const raw = p orelse return null;
+            e.data = @ptrCast(@alignCast(raw));
             e.cap = tokens;
         }
-        e.hash = 0;
-        e.tokens = 0;
         return e;
     }
 
@@ -264,15 +304,21 @@ pub const Vision = struct {
             for (&self.cache) |*e| {
                 if (e.data == null) continue;
                 allocated += 1;
-                if (lru == null or e.stamp < lru.?.stamp) lru = e;
+                if (lru) |cur| {
+                    if (e.stamp < cur.stamp) lru = e;
+                } else {
+                    lru = e;
+                }
             }
             if (allocated <= cache_keep) return;
-            _ = cuda.squid_cuda_free_host(@ptrCast(lru.?.data.?));
-            lru.?.* = .{};
+            const victim = lru orelse return;
+            if (victim.data) |p| _ = cuda.squid_cuda_free_host(@ptrCast(p));
+            victim.* = .{};
         }
     }
 
     fn ensure_loaded(self: *Vision) bool {
+        if (self.max_tokens == 0) return false;
         if (self.host != null) return true;
         if (self.load_failed) return false;
         self.load_failed = !self.load();
@@ -306,11 +352,15 @@ pub const Vision = struct {
 
         const total: usize = glob_bytes + vlayers * layer_bytes + proj_bytes;
         var hp: ?*anyopaque = null;
-        if (cuda.squid_cuda_malloc_host_pinned(&hp, total, 0) != 0 or hp == null) {
+        if (cuda.squid_cuda_malloc_host_pinned(&hp, total, 0) != 0) {
             tiger.print_stdout("[vision] cannot pin {d} MiB of host RAM for the encoder; images off\n", .{total >> 20});
             return false;
         }
-        const host: [*]u8 = @ptrCast(hp.?);
+        const hp_raw = hp orelse {
+            tiger.print_stdout("[vision] cannot pin {d} MiB of host RAM for the encoder; images off\n", .{total >> 20});
+            return false;
+        };
+        const host: [*]u8 = @ptrCast(hp_raw);
         const tmp = std.heap.page_allocator.alloc(u8, 4 * vd * 4 * vd * 2) catch {
             _ = cuda.squid_cuda_free_host(hp);
             return false;
@@ -367,14 +417,20 @@ pub const Vision = struct {
         const p_max: usize = 4 * @as(usize, self.max_tokens);
         self.stage_bytes = p_max * patch_in * 2 + 4 * 16 * 1024 * 4;
         var sp: ?*anyopaque = null;
-        if (cuda.squid_cuda_malloc_host_pinned(&sp, self.stage_bytes, 0) != 0 or sp == null) {
-            _ = cuda.squid_cuda_free_host(hp);
+        if (cuda.squid_cuda_malloc_host_pinned(&sp, self.stage_bytes, 0) != 0) {
+            _ = cuda.squid_cuda_free_host(hp_raw);
             return false;
         }
-        self.stage = @ptrCast(sp.?);
+        const sp_raw = sp orelse {
+            _ = cuda.squid_cuda_free_host(hp_raw);
+            return false;
+        };
+        self.stage = @ptrCast(sp_raw);
         if (tiger.getenv("SQUID_VISION_DUMP") != null) {
             var dp: ?*anyopaque = null;
-            if (cuda.squid_cuda_malloc_host_pinned(&dp, 3 * (p_max + 1) * vd * 4, 0) == 0) self.dbg = @ptrCast(@alignCast(dp.?));
+            if (cuda.squid_cuda_malloc_host_pinned(&dp, 3 * (p_max + 1) * vd * 4, 0) == 0) {
+                if (dp) |dp_raw| self.dbg = @ptrCast(@alignCast(dp_raw));
+            }
         }
         self.host = host;
         const ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / 1e6;
@@ -401,7 +457,7 @@ pub const Vision = struct {
         if (w != img.w or h != img.h or img.tokens > self.max_tokens) return null;
         const t1 = tiger.clock_monotonic_ns();
 
-        const stage = self.stage.?;
+        const stage = self.stage orelse return null;
         const patches: [*]f16 = @ptrCast(@alignCast(stage));
         const P: usize = @as(usize, img.gw) * img.gh;
         const rope: [*]f32 = @ptrCast(@alignCast(stage + 4 * @as(usize, self.max_tokens) * patch_in * 2));
@@ -416,14 +472,15 @@ pub const Vision = struct {
         const t2 = tiger.clock_monotonic_ns();
 
         const slot = self.take_slot(img.tokens) orelse return null;
-        const host = self.host.?;
+        const out_ptr = slot.data orelse return null;
+        const host = self.host orelse return null;
         const args: cuda.SquidVisionArgs = .{
             .glob = @ptrCast(host),
             .layers = @ptrCast(host + glob_bytes),
             .proj = @ptrCast(host + glob_bytes + vlayers * layer_bytes),
             .patches = @ptrCast(patches),
             .rope = rope,
-            .out = slot.data.?,
+            .out = out_ptr,
             .dbg = self.dbg,
             .scratch = scratch,
             .scratch_bytes = scratch_bytes,
@@ -437,7 +494,7 @@ pub const Vision = struct {
         }
         const t3 = tiger.clock_monotonic_ns();
         self.clock += 1;
-        slot.* = .{ .hash = img.hash, .tokens = img.tokens, .cap = slot.cap, .data = slot.data, .stamp = self.clock, .request = self.request };
+        slot.* = .{ .hash = img.hash, .tokens = img.tokens, .cap = slot.cap, .data = out_ptr, .stamp = self.clock, .request = self.request };
         self.encodes += 1;
         tiger.print_stdout("[vision] image {d}x{d}{s} -> {d} tokens: decode {d:.0} ms, preprocess {d:.0} ms, encoder {d:.0} ms\n", .{
             img.w,                                                     img.h,
@@ -445,8 +502,8 @@ pub const Vision = struct {
             @as(f64, @floatFromInt(t1 - t0)) / 1e6,                     @as(f64, @floatFromInt(t2 - t1)) / 1e6,
             @as(f64, @floatFromInt(t3 - t2)) / 1e6,
         });
-        if (self.dbg) |d| dump_debug(d, slot.data.?, img);
-        return slot.data.?;
+        if (self.dbg) |d| dump_debug(d, out_ptr, img);
+        return out_ptr;
     }
 };
 
@@ -462,6 +519,11 @@ const Loader = struct {
             self.ok = false;
             return null;
         };
+        if (info.dtype != .bf16) {
+            tiger.print_stdout("[vision] tensor {s}: dtype {s}, expected BF16\n", .{ name, @tagName(info.dtype) });
+            self.ok = false;
+            return null;
+        }
         if (info.byte_length != n * 2 or n * 2 > self.tmp.len) {
             tiger.print_stdout("[vision] tensor {s}: {d} bytes, expected {d}\n", .{ name, info.byte_length, n * 2 });
             self.ok = false;
@@ -611,7 +673,9 @@ fn resize_area(rgb: []const u8, w: u32, h: u32, tw: u32, th: u32) ?[]f32 {
 
 // SQUID_VISION_DUMP=<prefix>: write <prefix>.lnpre/.l0/.enc ([n,1024] f32) and .emb ([tokens,2304] f32).
 fn dump_debug(dbg: [*]const f32, emb: [*]const f32, img: *const ImageRef) void {
-    const prefix = std.mem.span(tiger.getenv("SQUID_VISION_DUMP").?);
+    const env = tiger.getenv("SQUID_VISION_DUMP") orelse return;
+    const prefix = std.mem.span(env);
+    if (prefix.len == 0) return;
     const n: usize = @as(usize, img.gw) * img.gh + 1;
     const parts = [_]struct { ext: []const u8, data: []const f32 }{
         .{ .ext = ".lnpre", .data = dbg[0 .. n * vd] },
