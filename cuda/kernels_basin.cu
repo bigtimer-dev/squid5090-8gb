@@ -169,8 +169,11 @@ basin_quest_score_kernel(
     int elig_end = elig_end_override;
     if (elig_end < 0) {
         int pos0 = *d_pos;
-        int tail_start = (pos0 - REL_EXTENT + 1) & ~15;
+        int next_pos = pos0 + B;
+        int tail_start = (next_pos - REL_EXTENT + 1) & ~15;
+        int sealed_blks = pos0 >> 4;
         elig_end = (tail_start > 0) ? (tail_start >> 4) : 0;
+        if (elig_end > sealed_blks) elig_end = sealed_blks;
         if (elig_end > M) elig_end = M;
     }
 
@@ -255,6 +258,7 @@ basin_select_evict_rebind_kernel(
     int32_t* __restrict__ admit_src,      // [NUM_KV_HEADS, C_max]
     int32_t* __restrict__ admit_dst,      // [NUM_KV_HEADS, C_max]
     int32_t* __restrict__ d_step_per_h,   // [NUM_KV_HEADS]
+    int B,
     int M,
     int W_BLKS,
     int C_cap,
@@ -276,8 +280,11 @@ basin_select_evict_rebind_kernel(
     int elig_end = elig_end_override;
     if (elig_end < 0) {
         int pos0 = *d_pos;
-        int tail_start = (pos0 - REL_EXTENT + 1) & ~15;
+        int next_pos = pos0 + B;
+        int tail_start = (next_pos - REL_EXTENT + 1) & ~15;
+        int sealed_blks = pos0 >> 4;
         elig_end = (tail_start > 0) ? (tail_start >> 4) : 0;
+        if (elig_end > sealed_blks) elig_end = sealed_blks;
         if (elig_end > M) elig_end = M;
     }
 
@@ -709,8 +716,8 @@ global_attn_bulk_splitk_basin_kernel(
     // Process 2 blocks (32 tokens) per tile; each slice (16 tokens) corresponds to exactly 1 BasinKV slot!
     for (int b0 = b_start; b0 < b_end; b0 += 2) {
         int b1 = b0 + 1;
-        bool valid0 = (g2c[b0] >= 0);
-        bool valid1 = (b1 < b_end) && (g2c[b1] >= 0);
+        bool valid0 = (g2c[b0] >= 0 && g2c[b0] < elig_blks);
+        bool valid1 = (b1 < b_end) && (g2c[b1] >= 0 && g2c[b1] < elig_blks);
         if (!valid0 && !valid1) continue;
 
         #pragma unroll
@@ -1249,7 +1256,7 @@ void launch_basin_lookahead(
         B, M, elig_end_override, d_pos, alpha);
     basin_select_evict_rebind_kernel<<<NUM_KV_HEADS, 256, 0, stream>>>(
         scores_scratch, gpu_to_cpu, cpu_to_gpu, slot_lrs, admit_src, admit_dst, d_step_per_h,
-        M, W_BLKS, C_cap, C_stride, elig_end_override, d_pos, cofetch_flag);
+        B, M, W_BLKS, C_cap, C_stride, elig_end_override, d_pos, cofetch_flag);
     basin_uva_gather_q4_kernel<<<dim3(C_stride, NUM_KV_HEADS), 128, 0, stream>>>(
         static_cast<const uint8_t*>(host_k), static_cast<const uint8_t*>(host_v), host_ks, host_vs,
         static_cast<uint8_t*>(hot_k), static_cast<uint8_t*>(hot_v), hot_ks, hot_vs,

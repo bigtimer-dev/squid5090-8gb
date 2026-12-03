@@ -77,8 +77,69 @@ static inline float e4m3_to_f32(uint8_t c) {
     return (c & 0x80) ? -f : f;
 }
 
-static inline float f16_to_f32(uint16_t h) { return _cvtsh_ss(h); }
-static inline uint16_t f32_to_f16(float f) { return _cvtss_sh(f, _MM_FROUND_TO_NEAREST_INT); }
+static int g_have_f16c = 0;
+
+static float f16_to_f32_scalar(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    uint32_t out;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            uint32_t m = mant;
+            uint32_t e = 127 - 14;
+            while ((m & 0x400u) == 0) { m <<= 1; e--; }
+            m &= 0x3ffu;
+            out = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7f800000u | (mant ? (0x00400000u | (mant << 13)) : 0u);
+    } else {
+        out = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &out, 4);
+    return f;
+}
+
+static uint16_t f32_to_f16_scalar(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, 4);
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const uint32_t exp = (bits >> 23) & 0xffu;
+    const uint32_t mant = bits & 0x7fffffu;
+    if (exp == 255) {
+        if (mant == 0) return (uint16_t)(sign | 0x7c00u);
+        return (uint16_t)(sign | 0x7e00u | (mant >> 13));
+    }
+    int e = (int)exp - 127 + 15;
+    if (e >= 31) return (uint16_t)(sign | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)sign;
+        const uint32_t m = mant | 0x800000u;
+        const int shift = 14 - e;
+        const uint32_t half = 1u << (shift - 1);
+        const uint32_t lsb = (m >> shift) & 1u;
+        const uint32_t rounded = (m + (half - 1u) + lsb) >> shift;
+        return (uint16_t)(sign | rounded);
+    }
+    const uint32_t lsb = (mant >> 13) & 1u;
+    const uint32_t rounded = mant + 0xfffu + lsb;
+    if (rounded >= 0x800000u) {
+        e += 1;
+        if (e >= 31) return (uint16_t)(sign | 0x7c00u);
+        return (uint16_t)(sign | ((uint32_t)e << 10));
+    }
+    return (uint16_t)(sign | ((uint32_t)e << 10) | (rounded >> 13));
+}
+
+__attribute__((target("f16c"))) static float f16_to_f32_f16c(uint16_t h) { return _cvtsh_ss(h); }
+__attribute__((target("f16c"))) static uint16_t f32_to_f16_f16c(float f) { return _cvtss_sh(f, _MM_FROUND_TO_NEAREST_INT); }
+
+static inline float f16_to_f32(uint16_t h) { return g_have_f16c ? f16_to_f32_f16c(h) : f16_to_f32_scalar(h); }
+static inline uint16_t f32_to_f16(float f) { return g_have_f16c ? f32_to_f16_f16c(f) : f32_to_f16_scalar(f); }
 
 // Rearrange x[K] (K % 128 == 0) so each 128-weight chunk is [x_even(64) | x_odd(64)]: the low nibbles of a chunk's
 // 64 code bytes hold the even k, the high nibbles the odd k.
@@ -263,6 +324,16 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) static inline void
     _mm_storeu_si128((__m128i*)(xq->lo16 + o), _mm256_castsi256_si128(lq));
     _mm_storeu_si128((__m128i*)(xq->lo16 + o + 32), _mm256_extracti128_si256(lq, 1));
     _mm_storeu_ps(&xq->sv[q][4 * (b & 3)], _mm_set1_ps(sv));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) static void quant_block_v_i16_ptr(
+    int16_t* q16, float (*sv_out)[16], int b, const float* a16) {
+    quant_block_v_i16(q16, sv_out, b, _mm512_loadu_ps(a16));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq"))) static void quant_block_v_x2_ptr(
+    XQ* xq, int b, const float* a16) {
+    quant_block_v_x2(xq, b, _mm512_loadu_ps(a16));
 }
 
 // x as fp16 (the shared buffer) -> quantized input, vectorized.
@@ -593,8 +664,8 @@ static void phase_up(const LayerBanks* lb, VisitState* vs, int b0, int b1) {
         }
         if (KERNEL_IS_INT(g_kernel)) {
             if (g_quant_scalar) quant_block(&vs->aq[k], i0 / 16, a16);
-            else if (g_kernel == KERNEL_I16X2) quant_block_v_x2(&vs->aq[k], i0 / 16, _mm512_loadu_ps(a16));
-            else quant_block_v_i16(vs->aq[k].q16, vs->aq[k].sv, i0 / 16, _mm512_loadu_ps(a16));
+            else if (g_kernel == KERNEL_I16X2) quant_block_v_x2_ptr(&vs->aq[k], i0 / 16, a16);
+            else quant_block_v_i16_ptr(vs->aq[k].q16, vs->aq[k].sv, i0 / 16, a16);
         }
         else for (int t = 0; t < 16; ++t) store_act(vs, k, i0 + t, a16[t]);
     }
@@ -866,13 +937,14 @@ static void futex_wake_u32(_Atomic uint32_t* addr, int n) { syscall(SYS_futex, (
 
 // Wait (briefly) for *addr to change from `seen`: MWAITX on the cache line (wakes on any write, including the
 // GPU's PCIe write; 25 us timeout) or a PAUSE.
-__attribute__((target("mwaitx"))) static inline void wait_change(const volatile void* addr, uint32_t seen) {
-    if (g_use_mwaitx) {
-        _mm_monitorx((void*)addr, 0, 0);
-        if (*(const volatile uint32_t*)addr == seen) _mm_mwaitx(2, 0xf0, 100000);
-    } else {
-        _mm_pause();
-    }
+__attribute__((target("mwaitx"))) static void mwaitx_once(const volatile void* addr, uint32_t seen) {
+    _mm_monitorx((void*)addr, 0, 0);
+    if (*(const volatile uint32_t*)addr == seen) _mm_mwaitx(2, 0xf0, 100000);
+}
+
+static inline void wait_change(const volatile void* addr, uint32_t seen) {
+    if (g_use_mwaitx) mwaitx_once(addr, seen);
+    else _mm_pause();
 }
 
 // DRAM keep-alive (SQUID_CPU_MOE_KEEPALIVE=<GB/s>, 0 = off). The SMU of these AMD APUs picks the data-fabric clock
@@ -1060,6 +1132,12 @@ static void run_phase(int phase) {
     }
 }
 
+static inline int layer_ready(int layer) {
+    if (layer < 0 || layer >= MAX_LAYERS) return 0;
+    const LayerBanks* lb = &g.layers[layer];
+    return lb->w13_codes != NULL && lb->w13_scales != NULL && lb->w2_codes != NULL && lb->w2_scales != NULL;
+}
+
 static void handle_multi(uint32_t seq);
 static void handle_request(uint32_t seq) {
     if (g.sh->mode == CPU_MOE_MODE_MULTI) { handle_multi(seq); return; }
@@ -1073,7 +1151,12 @@ static void handle_request(uint32_t seq) {
     vs->k0 = mask ? 0 : (sh->slot_begin < TOPK ? (int)sh->slot_begin : TOPK - 1);
     vs->ks = (!mask && sh->k_split > 0 && sh->k_split < INTER && sh->k_split % 128 == 0) ? (int)sh->k_split : 0;
     set_slots(vs, mask);
-    if (vs->layer < 0 || vs->layer >= MAX_LAYERS || !g.layers[vs->layer].w13_codes) vs->layer = 0;  // never fault
+    if (!layer_ready(vs->layer)) {
+        memset((void*)sh->y, 0, sizeof sh->y);
+        atomic_thread_fence(memory_order_release);
+        *(volatile uint32_t*)&sh->resp_seq = seq;
+        return;
+    }
     for (int k = 0; k < TOPK; ++k) {
         int e = sh->ids[k];
         vs->ids[k] = (e < 0 || e > 127) ? 0 : e;
@@ -1108,8 +1191,15 @@ static void handle_multi(uint32_t seq) {
     const uint64_t t0 = now_ns();
     CpuMoeShared* sh = g.sh;
     int layer = (int)sh->layer;
-    if (layer < 0 || layer >= MAX_LAYERS || !g.layers[layer].w13_codes) layer = 0;  // never fault
     const int n = sh->n_tok < 1 ? 1 : sh->n_tok > MT_MAX ? MT_MAX : (int)sh->n_tok;
+    if (!layer_ready(layer)) {
+        for (int t = 0; t < n; ++t) {
+            if (sh->mt_mask[t] & 0xffu) memset((void*)sh->mt_y[t], 0, sizeof sh->mt_y[t]);
+        }
+        atomic_thread_fence(memory_order_release);
+        *(volatile uint32_t*)&sh->resp_seq = seq;
+        return;
+    }
     const int fast = g_kernel == KERNEL_I16 && !g_mt_seq;
     double slots = 0;
     g_mt.n = n;
@@ -1230,11 +1320,13 @@ int cpu_moe_available(void) {
     if (g_have_avx512 < 0) {
         unsigned a, b, c, d;
         int ok = 0;
-        if (__get_cpuid(1, &a, &b, &c, &d) && (c & (1u << 27)) && (c & (1u << 29)) && (c & (1u << 12))) {  // osxsave, f16c, fma
+        if (__get_cpuid(1, &a, &b, &c, &d) && (c & (1u << 27))) {  // osxsave
             unsigned lo, hi;
             __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+            const int os_avx = (lo & 0x06u) == 0x06u;  // SSE + AVX state enabled
+            g_have_f16c = os_avx && ((c & (1u << 29)) != 0);
             const int os_zmm = (lo & 0xe6u) == 0xe6u;  // SSE, AVX, opmask, ZMM_Hi256, Hi16_ZMM state enabled
-            if (os_zmm && __get_cpuid_count(7, 0, &a, &b, &c, &d)) {
+            if (os_zmm && g_have_f16c && (c & (1u << 12)) && __get_cpuid_count(7, 0, &a, &b, &c, &d)) {
                 const int f = (b >> 16) & 1, dq = (b >> 17) & 1, bw = (b >> 30) & 1, vl = (b >> 31) & 1, vbmi = (c >> 1) & 1;
                 ok = f && dq && bw && vl && vbmi;
                 g_have_vnni = ok && ((c >> 11) & 1);
@@ -1501,6 +1593,10 @@ const char* cpu_moe_kernel_name(void) {
 
 // Single-threaded reference of a full visit (no runtime needed): used by the self-test.
 void cpu_moe_reference(int layer, const uint16_t* x16, const int32_t* ids, const float* wts, float* y_out) {
+    if (!layer_ready(layer)) {
+        memset(y_out, 0, HIDDEN * sizeof(float));
+        return;
+    }
     VisitState* vs = (VisitState*)aligned_alloc(64, sizeof(VisitState));
     vs->layer = layer;
     vs->k0 = 0;
@@ -1521,10 +1617,17 @@ void cpu_moe_reference(int layer, const uint16_t* x16, const int32_t* ids, const
 static double secs(void) { return now_ns() * 1e-9; }
 static uint8_t* g_ka;
 static size_t g_ka_bytes, g_ka_pos;
-static __m512i g_ka_acc;
+static uint32_t g_ka_acc[16] __attribute__((aligned(64)));
 // Spin until t_end; with KEEP_STREAM=n, stream n bytes of a 256 MB buffer between clock checks (DRAM keep-alive).
-static void gpu_time(double t_end, size_t stream_bytes) __attribute__((target("avx512f")));
 static double g_keep_gbps;  // KEEP_GBPS: rate-limit the keep-alive stream (0 = as fast as one thread can)
+__attribute__((target("avx512f"))) static void gpu_time_stream_avx512(size_t stream_bytes) {
+    __m512i acc = _mm512_load_si512((const void*)g_ka_acc);
+    for (size_t i = 0; i < stream_bytes; i += 64) {
+        acc = _mm512_xor_si512(acc, _mm512_load_si512((const void*)(g_ka + g_ka_pos)));
+        g_ka_pos = (g_ka_pos + 64) % g_ka_bytes;
+    }
+    _mm512_store_si512((void*)g_ka_acc, acc);
+}
 static void gpu_time(double t_end, size_t stream_bytes) {
     const double t_start = secs();
     double streamed = 0;
@@ -1535,9 +1638,17 @@ static void gpu_time(double t_end, size_t stream_bytes) {
         }
         streamed += stream_bytes;
         if (stream_bytes && g_ka) {
-            for (size_t i = 0; i < stream_bytes; i += 64) {
-                g_ka_acc = _mm512_xor_si512(g_ka_acc, _mm512_load_si512((const void*)(g_ka + g_ka_pos)));
-                g_ka_pos = (g_ka_pos + 64) % g_ka_bytes;
+            if (g_have_avx512) {
+                gpu_time_stream_avx512(stream_bytes);
+            } else {
+                uint64_t acc = g_ka_acc[0];
+                for (size_t i = 0; i < stream_bytes; i += 64) {
+                    uint64_t v;
+                    memcpy(&v, g_ka + g_ka_pos, sizeof v);
+                    acc ^= v;
+                    g_ka_pos = (g_ka_pos + 64) % g_ka_bytes;
+                }
+                g_ka_acc[0] = (uint32_t)(acc ^ (acc >> 32));
             }
         } else {
             _mm_pause();
@@ -1580,12 +1691,13 @@ int main(int argc, char** argv) {
             const uint8_t* c = mem + (size_t)r * 1152 * 7;
             const uint8_t* s = mem + w13c + (size_t)r * 144 * 7;
             float a, b, a16, b16, a2, b2;
-            rows2_dot_avx512(c, s, c + 1152, s + 144, xs, HIDDEN, &a, &b);
+            float ra = row_dot_ref(c, s, x, HIDDEN), rb = row_dot_ref(c + 1152, s + 144, x, HIDDEN);
+            if (g_have_avx512) rows2_dot_avx512(c, s, c + 1152, s + 144, xs, HIDDEN, &a, &b);
+            else a = ra, b = rb;
             if (g_have_vnni) rows2_dot_i16(c, s, c + 1152, s + 144, &xq, HIDDEN, &a16, &b16, NULL, NULL, 0);
             else a16 = a, b16 = b;
             if (g_have_vnni) rows2_dot_i16x2(c, s, c + 1152, s + 144, &xq, HIDDEN, &a2, &b2, NULL, NULL, 0);
             else a2 = a, b2 = b;
-            float ra = row_dot_ref(c, s, x, HIDDEN), rb = row_dot_ref(c + 1152, s + 144, x, HIDDEN);
             double d = fabs(a - ra) / (fabs(ra) + 1e-3), d2 = fabs(b - rb) / (fabs(rb) + 1e-3);
             if (d > maxrel) maxrel = d;
             if (d2 > maxrel) maxrel = d2;
@@ -1599,31 +1711,33 @@ int main(int argc, char** argv) {
         }
         printf("row kernels vs scalar reference (rel L2): fp32 %.3g | int16 %.3g | int16x2 %.3g   (fp32 max rel err %.3g, int16 %.3g)\n",
                sqrt(sf / sr), sqrt(se / sr), sqrt(se2 / sr), maxrel, maxrel16);
-        // vectorized quantization must match the scalar one bit for bit (random magnitudes incl. zeros, subnormals,
-        // fp16 extremes, values at the clamp)
-        static XQ qa, qb;
-        long bad = 0;
-        for (int trial = 0; trial < 2000; ++trial) {
-            uint16_t xh[HIDDEN];
-            float xf32[HIDDEN];
-            for (int i = 0; i < HIDDEN; ++i) {
-                uint16_t h = (uint16_t)rand();
-                if ((h & 0x7c00) == 0x7c00) h &= 0x7bff;  // no inf / NaN
-                if (trial % 7 == 0 && (i & 15) < 4) h = 0;
-                if (trial % 11 == 0) h &= 0x83ff;  // subnormals only
-                if (trial % 13 == 0 && (i & 15) == 0) h = 0x7bff;  // 65504
-                xh[i] = h;
-                xf32[i] = f16_to_f32(h);
+        if (g_have_avx512) {
+            // vectorized quantization must match the scalar one bit for bit (random magnitudes incl. zeros, subnormals,
+            // fp16 extremes, values at the clamp)
+            static XQ qa, qb;
+            long bad = 0;
+            for (int trial = 0; trial < 2000; ++trial) {
+                uint16_t xh[HIDDEN];
+                float xf32[HIDDEN];
+                for (int i = 0; i < HIDDEN; ++i) {
+                    uint16_t h = (uint16_t)rand();
+                    if ((h & 0x7c00) == 0x7c00) h &= 0x7bff;  // no inf / NaN
+                    if (trial % 7 == 0 && (i & 15) < 4) h = 0;
+                    if (trial % 11 == 0) h &= 0x83ff;  // subnormals only
+                    if (trial % 13 == 0 && (i & 15) == 0) h = 0x7bff;  // 65504
+                    xh[i] = h;
+                    xf32[i] = f16_to_f32(h);
+                }
+                if (trial % 17 == 0) for (int i = 16; i < 32; ++i) xh[i] = 0, xf32[i] = 0.f;  // all-zero block
+                memset(&qa, 0, sizeof qa); memset(&qb, 0, sizeof qb);
+                quant_x(xf32, HIDDEN, &qa);
+                quant_x_f16_k(xh, HIDDEN, &qb, 1);
+                if (memcmp(&qa, &qb, sizeof qa)) ++bad;
+                for (int bb = 0; bb < HIDDEN / 16; ++bb) quant_block_v_x2_ptr(&qb, bb, xf32 + 16 * bb);  // activation path
+                if (memcmp(&qa, &qb, sizeof qa)) ++bad;
             }
-            if (trial % 17 == 0) for (int i = 16; i < 32; ++i) xh[i] = 0, xf32[i] = 0.f;  // all-zero block
-            memset(&qa, 0, sizeof qa); memset(&qb, 0, sizeof qb);
-            quant_x(xf32, HIDDEN, &qa);
-            quant_x_f16_k(xh, HIDDEN, &qb, 1);
-            if (memcmp(&qa, &qb, sizeof qa)) ++bad;
-            for (int bb = 0; bb < HIDDEN / 16; ++bb) quant_block_v_x2(&qb, bb, _mm512_loadu_ps(xf32 + 16 * bb));  // activation path
-            if (memcmp(&qa, &qb, sizeof qa)) ++bad;
+            printf("vector quant vs scalar quant: %s (%ld mismatching of 4000)\n", bad ? "MISMATCH" : "bit-identical", bad);
         }
-        printf("vector quant vs scalar quant: %s (%ld mismatching of 4000)\n", bad ? "MISMATCH" : "bit-identical", bad);
     }
     // threaded runtime driven by a fake GPU (this thread)
     CpuMoeShared* sh = (CpuMoeShared*)aligned_alloc(4096, sizeof(CpuMoeShared));
@@ -1792,7 +1906,12 @@ int main(int argc, char** argv) {
             }
         }
         const double tok = (secs() - t_tok0) / ntok;
-        if (g_ka) { volatile int sink = _mm512_reduce_add_epi32(g_ka_acc); (void)sink; }
+        if (g_ka) {
+            uint32_t s = 0;
+            for (int i = 0; i < 16; ++i) s += g_ka_acc[i];
+            volatile uint32_t sink = s;
+            (void)sink;
+        }
         printf("pattern %s: token %.2f ms (%.2f tok/s) | CPU visit avg %.0f us max %.0f us over %d\n", pat, tok * 1e3, 1.0 / tok,
                cpu_tot / ncpu * 1e6, cpu_max * 1e6, ncpu);
     }

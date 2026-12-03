@@ -59,23 +59,36 @@ __global__ void __launch_bounds__(kThreads) cpu_moe_exchange_kernel(
     __threadfence_system();
     __syncthreads();
 
+    __shared__ int s_timed_out;
     if (tid == 0) {
-        const uint32_t s = s_seq;
-        __threadfence_system();
-        st_release_sys_u32(&sh->req_seq, s);
-        const uint64_t t0 = global_timer_ns();
-        while (ld_acquire_sys_u32(&sh->resp_seq) != s) {
-            if (global_timer_ns() - t0 > kTimeoutNs) {
-                atomicExch(err, 1);
-                break;
+        s_timed_out = 0;
+        if (err && atomicAdd(err, 0) != 0) {
+            s_timed_out = 1;
+        } else {
+            const uint32_t s = s_seq;
+            __threadfence_system();
+            st_release_sys_u32(&sh->req_seq, s);
+            const uint64_t t0 = global_timer_ns();
+            while (ld_acquire_sys_u32(&sh->resp_seq) != s) {
+                if (global_timer_ns() - t0 > kTimeoutNs) {
+                    if (err) atomicExch(err, 1);
+                    s_timed_out = 1;
+                    break;
+                }
             }
         }
     }
     __syncthreads();
 
+    float4* od = reinterpret_cast<float4*>(out);
+    if (s_timed_out) {
+        const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = tid; i < kHidden / 4; i += kThreads) od[i] = zero;
+        return;
+    }
+
     // Response: y (f32, 9.2 KB). ld.cv: never reuse a cached copy of system memory.
     const float4* ys = reinterpret_cast<const float4*>(sh->y);
-    float4* od = reinterpret_cast<float4*>(out);
     for (int i = tid; i < kHidden / 4; i += kThreads) od[i] = __ldcv(ys + i);
 }
 
@@ -271,19 +284,28 @@ __global__ void __launch_bounds__(kWaitMultiThreads) cpu_moe_wait_add_multi_kern
     const float* __restrict__ udir) {
     const int posted = glist[32 * CPU_MOE_MT_MAX];
     if (posted == 0 && udir == nullptr) return;
+    __shared__ int s_timed_out;
+    if (threadIdx.x == 0) s_timed_out = 0;
+    __syncthreads();
     if (posted != 0) {
         if (threadIdx.x == 0) {
-            const uint32_t s = *seq_ctr;
-            const uint64_t t0 = global_timer_ns();
-            while (ld_acquire_sys_u32(&sh->resp_seq) != s) {
-                if (global_timer_ns() - t0 > kTimeoutNs) {
-                    atomicExch(err, 1);
-                    break;
+            if (err && atomicAdd(err, 0) != 0) {
+                s_timed_out = 1;
+            } else {
+                const uint32_t s = *seq_ctr;
+                const uint64_t t0 = global_timer_ns();
+                while (ld_acquire_sys_u32(&sh->resp_seq) != s) {
+                    if (global_timer_ns() - t0 > kTimeoutNs) {
+                        if (err) atomicExch(err, 1);
+                        s_timed_out = 1;
+                        break;
+                    }
                 }
             }
         }
         __syncthreads();
     }
+    const bool timed_out = (s_timed_out != 0);
     const int tid = threadIdx.x;  // 0..575, 1 float4 per thread (576 * 4 = 2304 = kHidden)
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -292,7 +314,7 @@ __global__ void __launch_bounds__(kWaitMultiThreads) cpu_moe_wait_add_multi_kern
     float4 dv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (udir) dv = __ldg(reinterpret_cast<const float4*>(udir) + tid);
     for (int t = 0; t < n; ++t) {
-        const bool has_cpu = (posted != 0) && (glist[32 * t + 17] != 0);
+        const bool has_cpu = (posted != 0) && !timed_out && (glist[32 * t + 17] != 0);
         if (!has_cpu && !udir) continue;
         float4* od = reinterpret_cast<float4*>(out + (size_t)t * kHidden);
         float4 v = od[tid];
@@ -323,17 +345,25 @@ __global__ void __launch_bounds__(kWaitMultiThreads) cpu_moe_wait_add_multi_kern
 __global__ void __launch_bounds__(kThreads) cpu_moe_wait_add_kernel(
     CpuMoeShared* sh, const uint32_t* seq_ctr, float* __restrict__ out, int32_t* err, const int32_t* posted) {
     if (posted && *posted == 0) return;  // decode expert cache: every slot was cached, no CPU request
+    __shared__ int s_timed_out;
     if (threadIdx.x == 0) {
-        const uint32_t s = *seq_ctr;
-        const uint64_t t0 = global_timer_ns();
-        while (ld_acquire_sys_u32(&sh->resp_seq) != s) {
-            if (global_timer_ns() - t0 > kTimeoutNs) {
-                atomicExch(err, 1);
-                break;
+        s_timed_out = 0;
+        if (err && atomicAdd(err, 0) != 0) {
+            s_timed_out = 1;
+        } else {
+            const uint32_t s = *seq_ctr;
+            const uint64_t t0 = global_timer_ns();
+            while (ld_acquire_sys_u32(&sh->resp_seq) != s) {
+                if (global_timer_ns() - t0 > kTimeoutNs) {
+                    if (err) atomicExch(err, 1);
+                    s_timed_out = 1;
+                    break;
+                }
             }
         }
     }
     __syncthreads();
+    if (s_timed_out) return;
     const float4* ys = reinterpret_cast<const float4*>(sh->y);
     float4* od = reinterpret_cast<float4*>(out);
     for (int i = threadIdx.x; i < kHidden / 4; i += kThreads) {

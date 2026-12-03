@@ -353,11 +353,12 @@ pub const Engine = struct {
     dcache_hole_restores: u64 = 0,
     dcache_hole_check: bool = false,
     // SQUID_DECODE_CACHE_LAZY=1: ensure_decode_cache lists the slot uploads and decoding starts at once; the copies
-    // run on aux_stream in chunks (one event each, at most lazy_inflight experts queued ahead of the landed ones, so
+    // run on dcache_copy_stream in chunks (one event each, at most lazy_inflight experts queued ahead of the landed ones, so
     // the copy queue never blocks the host) and each landed chunk switches its experts on in the cmap at a token
     // boundary. Until then they are "not cached" (the CPU computes them).
     dcache_lazy: bool = false,
     dcache_lazy_armed: bool = false, // set by generate around its ensure_decode_bank (the only caller that polls)
+    dcache_copy_stream: ?*anyopaque = null,
     dcache_fill_fork: ?*anyopaque = null,
     dcache_fill_last: ?*anyopaque = null, // the join's event
     dcache_fill_evs: [lazy_ring]?*anyopaque = @splat(null),
@@ -410,6 +411,7 @@ pub const Engine = struct {
     cpu_moe_sh_host: ?*anyopaque = null,
     cpu_moe_sh_dev: ?*anyopaque = null,
     cpu_moe_ctr: ?[*]u32 = null,
+    h_cpu_moe_err: ?*u32 = null,
 
     // SQUID_ROUTE_TRACE=path: record every B = 1 decode token's top-8 expert ids per visit ([token][48][8] i32,
     // mapped host memory) and write them to `path` at exit (prefixed by the u32 token count).
@@ -1242,10 +1244,11 @@ pub const Engine = struct {
         if (self.dcache_lazy) {
             tiger.assert(n < 4096);
             self.dcache_pend = pa.alloc(u32, n) catch unreachable;
+            tiger.assert_cuda(cuda.squid_cuda_stream_create(&self.dcache_copy_stream));
             tiger.assert_cuda(cuda.squid_cuda_event_create(&self.dcache_fill_fork, 0));
             tiger.assert_cuda(cuda.squid_cuda_event_create(&self.dcache_fill_last, 0));
             for (&self.dcache_fill_evs) |*e| tiger.assert_cuda(cuda.squid_cuda_event_create(e, 0));
-            tiger.print_stdout("[dcache] lazy upload: the per-request slot uploads run on aux_stream in chunks of {d} while decoding starts\n", .{lazy_chunk});
+            tiger.print_stdout("[dcache] lazy upload: the per-request slot uploads run on dcache_copy_stream in chunks of {d} while decoding starts\n", .{lazy_chunk});
         }
         self.dcache_sel0 = pa.alloc(u16, n) catch unreachable;
         @memcpy(self.dcache_sel0, self.dcache_sel);
@@ -1417,7 +1420,7 @@ pub const Engine = struct {
         if (lazy and np > 0) {
             // after everything queued so far (the prefill that used bank A's buffers, the hole restores)
             tiger.assert_cuda(cuda.squid_cuda_event_record(self.dcache_fill_fork, self.stream));
-            tiger.assert_cuda(cuda.squid_cuda_stream_wait_event(self.aux_stream, self.dcache_fill_fork));
+            tiger.assert_cuda(cuda.squid_cuda_stream_wait_event(self.dcache_copy_stream, self.dcache_fill_fork));
             self.dcache_npend = np;
             self.dcache_pq = 0;
             self.dcache_pc = 0;
@@ -1434,7 +1437,7 @@ pub const Engine = struct {
         self.dcache_valid = true;
     }
 
-    /// Lazy upload: queue the 4 copies of listed upload i on aux_stream (skipped if its slot was switched off).
+    /// Lazy upload: queue the 4 copies of listed upload i on dcache_copy_stream (skipped if its slot was switched off).
     fn dcache_fill_copy(self: *Engine, i: usize) void {
         const ne = constants.expert_count;
         const pc = self.dcache_pend[i];
@@ -1448,7 +1451,7 @@ pub const Engine = struct {
         for (0..4) |a| {
             const sz = self.dcache_esz[a];
             const src: [*]const u8 = @ptrCast(srcs[a]);
-            tiger.assert_cuda(cuda.squid_cuda_memcpy_default_async(@ptrCast(self.dcache_slot_ptr(a, c)), @ptrCast(src + e * sz), @intCast(sz), self.aux_stream));
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_default_async(@ptrCast(self.dcache_slot_ptr(a, c)), @ptrCast(src + e * sz), @intCast(sz), self.dcache_copy_stream));
         }
     }
 
@@ -1461,7 +1464,7 @@ pub const Engine = struct {
             const end = @min(self.dcache_pq + lazy_chunk, self.dcache_npend);
             while (self.dcache_pq < end) : (self.dcache_pq += 1) self.dcache_fill_copy(self.dcache_pq);
             const r = self.dcache_fill_tail % lazy_ring;
-            tiger.assert_cuda(cuda.squid_cuda_event_record(self.dcache_fill_evs[r], self.aux_stream));
+            tiger.assert_cuda(cuda.squid_cuda_event_record(self.dcache_fill_evs[r], self.dcache_copy_stream));
             self.dcache_fill_end[r] = end;
             self.dcache_fill_tail += 1;
         }
@@ -1518,7 +1521,7 @@ pub const Engine = struct {
     fn dcache_fill_join(self: *Engine) void {
         if (self.dcache_npend == 0) return;
         while (self.dcache_pq < self.dcache_npend) : (self.dcache_pq += 1) self.dcache_fill_copy(self.dcache_pq);
-        tiger.assert_cuda(cuda.squid_cuda_event_record(self.dcache_fill_last, self.aux_stream));
+        tiger.assert_cuda(cuda.squid_cuda_event_record(self.dcache_fill_last, self.dcache_copy_stream));
         tiger.assert_cuda(cuda.squid_cuda_stream_wait_event(self.stream, self.dcache_fill_last));
         self.dcache_lazy_late += 1;
         self.dcache_fill_commit(self.dcache_npend);
@@ -2175,10 +2178,16 @@ pub const Engine = struct {
             if (cpu >= 0) cuda.cpu_moe_pin_current_thread(cpu);
         }
 
+        var h_err_raw: ?*anyopaque = null;
+        tiger.assert_cuda(cuda.squid_cuda_malloc_host_pinned(&h_err_raw, @sizeOf(u32), 0));
+        const h_err: *u32 = @ptrCast(@alignCast(h_err_raw.?));
+        h_err.* = 0;
+
         self.cpu_moe_layers = mask;
         self.cpu_moe_sh_host = sh_host;
         self.cpu_moe_sh_dev = sh_dev;
         self.cpu_moe_ctr = @ptrCast(@alignCast(ctr.?));
+        self.h_cpu_moe_err = h_err;
         tiger.print_stdout("[cpu-moe] on: {d} layers (mask 0x{x:0>6}) computed by {d} CPU threads{s}, kernel {s}\n", .{ @popCount(mask), mask, n_threads, if (pin) " (pinned)" else "", std.mem.span(cuda.cpu_moe_kernel_name()) });
 
         if (tiger.getenv("SQUID_CPU_MOE_GPU_SLOTS")) |v| {
@@ -2286,6 +2295,27 @@ pub const Engine = struct {
         var flag: [2]u32 = undefined;
         tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h(@ptrCast(&flag), @ptrCast(self.cpu_moe_ctr.?), 8));
         tiger.print_stdout("[cpu-moe] check done: worst rel L2 err {e:.3}, requests {d}, timeout flag {d}\n", .{ worst_rel, flag[0], flag[1] });
+        if (flag[1] != 0) {
+            tiger.print_stderr("[cpu-moe] FATAL: GPU timed out waiting for CPU MoE worker during check_cpu_moe (timeout flag = {d})\n", .{flag[1]});
+            @panic("CPU MoE GPU timeout");
+        }
+    }
+
+    fn queue_cpu_moe_err_check(self: *Engine) void {
+        if (self.cpu_moe_layers == 0) return;
+        if (self.h_cpu_moe_err) |ep| {
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(ep), @ptrCast(self.cpu_moe_ctr.? + 1), @sizeOf(u32), self.stream));
+        }
+    }
+
+    fn assert_cpu_moe_ok(self: *Engine, where: []const u8) void {
+        if (self.cpu_moe_layers == 0) return;
+        if (self.h_cpu_moe_err) |ep| {
+            if (ep.* != 0) {
+                tiger.print_stderr("[cpu-moe] FATAL: GPU timed out waiting for CPU MoE worker during {s} (timeout flag = {d})\n", .{ where, ep.* });
+                @panic("CPU MoE GPU timeout");
+            }
+        }
     }
 
     fn deinit_cpu_moe(self: *Engine) void {
@@ -2298,6 +2328,8 @@ pub const Engine = struct {
         if (req > 0) {
             tiger.print_stdout("[cpu-moe] {d} visits, avg {d:.1} us, max {d:.1} us\n", .{ req, @as(f64, @floatFromInt(busy)) / @as(f64, @floatFromInt(req)) / 1000.0, @as(f64, @floatFromInt(mx)) / 1000.0 });
         }
+        if (self.h_cpu_moe_err) |p| tiger.assert_cuda(cuda.squid_cuda_free_host(@ptrCast(p)));
+        self.h_cpu_moe_err = null;
         if (self.cpu_moe_ctr) |c| tiger.assert_cuda(cuda.squid_cuda_free(@ptrCast(c)));
         if (self.cpu_moe_sh_host) |p| tiger.assert_cuda(cuda.squid_cuda_free_host(p));
         self.cpu_moe_layers = 0;
@@ -2308,6 +2340,18 @@ pub const Engine = struct {
     const lazy_inflight: usize = 128; // experts queued ahead of the landed ones (~520 pending operations)
 
     pub fn deinit(self: *Engine) void {
+        // 1. Drain every GPU stream before stopping CPU MoE threads or freeing host/device memory
+        // (covers in-flight dcache_*_restore on stream, dspark_commit on aux_stream, basin_lookahead on
+        // basin_stream, and lazy decode-cache H2D copies on dcache_copy_stream).
+        if (self.stream) |s| tiger.assert_cuda(cuda.squid_cuda_stream_sync(s));
+        if (self.aux_stream) |s| tiger.assert_cuda(cuda.squid_cuda_stream_sync(s));
+        if (self.basin_stream) |s| tiger.assert_cuda(cuda.squid_cuda_stream_sync(s));
+        if (self.dcache_copy_stream) |s| tiger.assert_cuda(cuda.squid_cuda_stream_sync(s));
+
+        // 2. Stop CPU MoE threads BEFORE freeing dcache_demote_host or any host weight buffers they hold pointers to.
+        self.deinit_route_trace();
+        self.deinit_cpu_moe();
+
         if (self.dbank_uploads > 0) {
             tiger.print_stdout("[dbank] {d} uploads of layer {d}'s experts, avg {d:.1} ms\n", .{ self.dbank_uploads, self.dbank_layer, @as(f64, @floatFromInt(self.dbank_upload_ns)) / @as(f64, @floatFromInt(self.dbank_uploads)) / 1e6 });
         }
@@ -2318,10 +2362,10 @@ pub const Engine = struct {
             if (self.dcache_nh > 0) tiger.print_stdout("[dcache] hole slots: {d}, restored {d} times\n", .{ self.dcache_nh, self.dcache_hole_restores });
             if (self.dcache_lazy) {
                 tiger.print_stdout("[dcache] lazy uploads: {d}, avg copy {d:.1} ms ({d} timed); {d} token boundaries with a fill in flight; {d} joined before landing\n", .{ self.dcache_lazy_fills, if (self.dcache_lazy_timed > 0) self.dcache_lazy_fill_ms / @as(f64, @floatFromInt(self.dcache_lazy_timed)) else 0.0, self.dcache_lazy_timed, self.dcache_lazy_tokens, self.dcache_lazy_late });
-                if (self.aux_stream) |s| tiger.assert_cuda(cuda.squid_cuda_stream_sync(s));
                 if (self.dcache_fill_fork) |e| tiger.assert_cuda(cuda.squid_cuda_event_destroy(e));
                 if (self.dcache_fill_last) |e| tiger.assert_cuda(cuda.squid_cuda_event_destroy(e));
                 for (self.dcache_fill_evs) |ev| if (ev) |e| tiger.assert_cuda(cuda.squid_cuda_event_destroy(e));
+                if (self.dcache_copy_stream) |s| tiger.assert_cuda(cuda.squid_cuda_stream_destroy(s));
                 std.heap.page_allocator.free(self.dcache_pend);
             }
             if (self.dcache_hist) |p| tiger.assert_cuda(cuda.squid_cuda_free(@ptrCast(p)));
@@ -2350,8 +2394,6 @@ pub const Engine = struct {
             }
             self.dcache_n = 0;
         }
-        self.deinit_route_trace();
-        self.deinit_cpu_moe();
         if (self.b1_graph_exec) |g| tiger.assert_cuda(cuda.squid_cuda_graph_destroy(g));
         for (&self.spec_graph_exec) |*g| {
             if (g.*) |exec| tiger.assert_cuda(cuda.squid_cuda_graph_destroy(exec));
@@ -3267,6 +3309,8 @@ pub const Engine = struct {
                         if (!live_matched_live) {
                             self.restore_local_state_checkpoint(live_best_slot.?);
                             if (self.basin_enabled) self.basin_restore_to_pos(start_pos);
+                        } else if (self.basin_enabled) {
+                            self.basin_flush_partial_tail(start_pos);
                         }
                         self.current_position = @intCast(start_pos);
                         tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_pos), @ptrCast(&self.current_position), @sizeOf(i32), self.stream));
@@ -3395,6 +3439,8 @@ pub const Engine = struct {
             }
             if (prompt_len >= 128) {
                 self.save_local_state_checkpoint(2, prompt_len);
+            } else if (self.basin_enabled) {
+                self.basin_flush_partial_tail(prompt_len);
             }
         }
         stats.prefill_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - prefill_start_ns)) / 1_000_000.0;
@@ -3481,8 +3527,10 @@ pub const Engine = struct {
                     cuda.squid_launch_inc_pos_and_copy_tok(self.d_pos, &self.d_tokens[0], &self.d_next_tokens[0], self.stream);
                 }
                 tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.h_accepted.?), @ptrCast(self.d_next_tokens), @sizeOf(i32), self.stream));
+                self.queue_cpu_moe_err_check();
                 if (self.dcache_npend > 0) self.dcache_fill_topup();
                 tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+                self.assert_cpu_moe_ok("decode(b1)");
                 if (self.dcache_npend > 0) self.dcache_fill_poll();
 
                 if (self.prefix_cache.enabled and shield_tokens == 0 and self.prefix_cache.session_len < self.context_tokens_max) {
@@ -3544,8 +3592,10 @@ pub const Engine = struct {
                     tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.h_num_accepted.?), @ptrCast(self.d_num_acc), @sizeOf(i32), self.stream));
                     tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.h_accepted.?), @ptrCast(self.d_accepted), @as(usize, batch_u) * @sizeOf(i32), self.stream));
                 }
+                self.queue_cpu_moe_err_check();
                 if (self.dcache_npend > 0) self.dcache_fill_topup();
                 tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+                self.assert_cpu_moe_ok("decode(spec_cpu)");
                 if (self.dcache_npend > 0) self.dcache_fill_poll();
 
                 const width: i32 = if (spec_cpu_adapt) self.h_chosen_width.?.* else batch;
@@ -3788,8 +3838,10 @@ pub const Engine = struct {
                 self.dbank_use = false;
                 cuda.squid_launch_inc_pos_and_copy_tok(self.d_pos, &self.d_tokens[0], &self.d_next_tokens[0], self.stream);
                 tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.h_accepted.?), @ptrCast(self.d_next_tokens), @sizeOf(i32), self.stream));
+                self.queue_cpu_moe_err_check();
                 if (self.dcache_npend > 0) self.dcache_fill_topup();
                 tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+                self.assert_cpu_moe_ok("decode(spec_tail_b1)");
                 if (self.dcache_npend > 0) self.dcache_fill_poll();
 
                 if (self.prefix_cache.enabled and shield_tokens == 0 and self.prefix_cache.session_len < self.context_tokens_max) {
@@ -3819,6 +3871,8 @@ pub const Engine = struct {
             self.prefix_cache.gpu_live_at_pos = self.current_position;
             if (self.prefix_cache.session_len >= 128) {
                 self.save_local_state_checkpoint(3, self.prefix_cache.session_len);
+            } else if (self.basin_enabled) {
+                self.basin_flush_partial_tail(self.prefix_cache.session_len);
             }
             const added_since_persist: u32 = if (prompt_len > self.prefix_cache.last_persisted_len)
                 (prompt_len - self.prefix_cache.last_persisted_len)
@@ -4036,8 +4090,10 @@ pub const Engine = struct {
             self.record_target_forward(@intCast(batch), use_mtp, is_last);
             self.dbank_use = false;
             self.img_inject_pos = -1;
+            self.queue_cpu_moe_err_check();
             if (self.dcache_npend > 0) self.dcache_fill_topup();
             tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+            self.assert_cpu_moe_ok("prefill_tail_cpu");
             if (self.dcache_npend > 0) self.dcache_fill_poll();
             self.current_position += @intCast(batch);
             if (self.basin_enabled) self.basin_flush_and_seal_to(@intCast(self.current_position));
@@ -4739,9 +4795,10 @@ pub const Engine = struct {
 
         self.reset();
         self.stage_lend_end();
+        const step_toks: u32 = if (use_mtp) (num_drafts + 1) else 1;
         if (self.dcache_tail_pos.len > 0) {
-            // decode at sim_pos (+ iterations); the memset below also clears the tail slots: re-upload the usable ones
-            self.reset_decode_cache_session(@as(u32, @intCast(sim_pos)) + iterations + 8);
+            // decode at sim_pos (+ iterations * step_toks); the memset below also clears the tail slots: re-upload the usable ones
+            self.reset_decode_cache_session(@as(u32, @intCast(sim_pos)) + iterations * step_toks + 8);
             for (0..self.dcache_tail_pos.len) |t| self.dcache_loaded[self.dcache_tb + t - self.dcache_na] = 0xffff;
             self.dcache_valid = false;
         }
@@ -4766,6 +4823,45 @@ pub const Engine = struct {
                 tiger.assert_cuda(cuda.squid_cuda_memset_async(ks, 0, scale_bytes, self.stream));
                 tiger.assert_cuda(cuda.squid_cuda_memset_async(self.v_scale[vi].?, 0, scale_bytes, self.stream));
             }
+        }
+        if (self.basin_enabled) {
+            // Zero host cold KV + VRAM hot slabs, seal Quest INT8 blocks through the benchmark window, and prime hot slots at sim_pos.
+            const init_toks: u32 = @min(self.context_tokens_max, @as(u32, @intCast(sim_pos)) + iterations * step_toks + 16);
+            const hk_zero_bytes: usize = @as(usize, init_toks) * (constants.kv_dim / 2);
+            const hs_zero_bytes: usize = @as(usize, init_toks) * constants.kv_q4_scales_per_token * 2;
+            const n_kv: u64 = constants.kv_head_count;
+            const w_tok64: u64 = @as(u64, self.basin_cfg.w_blks) * basin_block_tokens;
+            const hot_data_bytes: usize = @intCast(n_kv * w_tok64 * (constants.head_dim / 2));
+            const hot_scale_bytes: usize = @intCast(n_kv * w_tok64 * constants.kv_q4_groups_per_head * 2);
+            const seal_blks: u32 = init_toks >> 4;
+            var gi: usize = 0;
+            while (gi < basin_global_visit_count) : (gi += 1) {
+                @memset(self.basin_host_k_h[gi][0..hk_zero_bytes], 0);
+                @memset(self.basin_host_v_h[gi][0..hk_zero_bytes], 0);
+                @memset(self.basin_host_ks_h[gi][0..hs_zero_bytes], 0);
+                @memset(self.basin_host_vs_h[gi][0..hs_zero_bytes], 0);
+                tiger.assert_cuda(cuda.squid_cuda_memset_async(self.basin_hot_k[gi].?, 0, hot_data_bytes, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memset_async(self.basin_hot_v[gi].?, 0, hot_data_bytes, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memset_async(self.basin_hot_ks[gi].?, 0, hot_scale_bytes, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memset_async(self.basin_hot_vs[gi].?, 0, hot_scale_bytes, self.stream));
+                if (seal_blks > 0) {
+                    cuda.squid_launch_basin_seal_quest_from_q4(
+                        self.basin_host_k_d[gi].?,
+                        self.basin_host_ks_d[gi].?,
+                        @intCast(self.context_tokens_max),
+                        0,
+                        @intCast(seal_blks),
+                        @intCast(self.basin_m_blks),
+                        self.basin_idx_kmin[gi],
+                        self.basin_idx_kmax[gi],
+                        self.basin_idx_smin[gi],
+                        self.basin_idx_smax[gi],
+                        self.stream,
+                    );
+                }
+            }
+            self.basin_sealed_blks = seal_blks;
+            self.basin_seal_and_prime(@intCast(sim_pos));
         }
         if (use_mtp) {
             const cap: u64 = @intCast(self.ds_kv_cap[1]);
@@ -4803,14 +4899,33 @@ pub const Engine = struct {
         } else self.ensure_spec_graph(num_drafts);
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
 
-        const graph_exec = if (use_mtp) self.spec_graph_exec[num_drafts].? else self.b1_graph_exec.?;
+        const graph_exec: ?*anyopaque = if (self.use_graphs) (if (use_mtp) self.spec_graph_exec[num_drafts].? else self.b1_graph_exec.?) else null;
+        const ds_ks_const: [constants.mtp_layer_count]?*const anyopaque = .{ self.ds_k_scale[0], self.ds_k_scale[1], self.ds_k_scale[2] };
+        const ds_vs_const: [constants.mtp_layer_count]?*const anyopaque = .{ self.ds_v_scale[0], self.ds_v_scale[1], self.ds_v_scale[2] };
+        const batch: i32 = @intCast(step_toks);
         if (self.cpu_moe_layers != 0) cuda.cpu_moe_kick();
         var warmup: u32 = 0;
         while (warmup < 4) : (warmup += 1) {
             tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_pos), @ptrCast(&sim_pos), @sizeOf(i32), self.stream));
-            tiger.assert_cuda(cuda.squid_cuda_graph_launch(graph_exec, self.stream));
+            if (graph_exec) |g| {
+                tiger.assert_cuda(cuda.squid_cuda_graph_launch(g, self.stream));
+            } else if (!use_mtp) {
+                self.dbank_use = self.dbank_layer >= 0 or self.dcache_n > 0;
+                self.record_target_forward(1, false, true);
+                self.dbank_use = false;
+                cuda.squid_launch_inc_pos_and_copy_tok(self.d_pos, &self.d_tokens[0], &self.d_next_tokens[0], self.stream);
+            } else {
+                self.dbank_use = self.cpu_moe_layers != 0 and (self.dbank_layer >= 0 or self.dcache_n > 0);
+                cuda.squid_launch_dspark_draft(w.embed.?, w.embed_norm.?, &w.dspark, self.d_anchor, self.d_pos, @intCast(num_drafts), &self.ds_k_cache, &self.ds_v_cache, &ds_ks_const, &ds_vs_const, &self.ds_kv_cap, self.ds_ring_sink, @intFromEnum(self.kv_format), self.split_buf, self.ds_f_ring.?, self.ds_ws, self.d_drafts, null, self.stream);
+                cuda.squid_launch_assemble_verify_tokens(self.d_anchor, self.d_drafts, self.d_tokens, @intCast(num_drafts), self.stream);
+                self.record_target_forward(batch, true, true);
+                cuda.squid_launch_spec_verify(self.d_next_tokens, self.d_drafts, batch, self.d_accepted, self.d_num_acc, self.d_pos, self.d_anchor, self.stream);
+                self.dbank_use = false;
+            }
         }
+        self.queue_cpu_moe_err_check();
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+        self.assert_cpu_moe_ok("bench_step_at_pos(warmup)");
 
         tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.d_pos), @ptrCast(&sim_pos), @sizeOf(i32), self.stream));
         var ev0: ?*anyopaque = null;
@@ -4823,10 +4938,26 @@ pub const Engine = struct {
         tiger.assert_cuda(cuda.squid_cuda_event_record(ev0, self.stream));
         var it: u32 = 0;
         while (it < iterations) : (it += 1) {
-            tiger.assert_cuda(cuda.squid_cuda_graph_launch(graph_exec, self.stream));
+            if (graph_exec) |g| {
+                tiger.assert_cuda(cuda.squid_cuda_graph_launch(g, self.stream));
+            } else if (!use_mtp) {
+                self.dbank_use = self.dbank_layer >= 0 or self.dcache_n > 0;
+                self.record_target_forward(1, false, true);
+                self.dbank_use = false;
+                cuda.squid_launch_inc_pos_and_copy_tok(self.d_pos, &self.d_tokens[0], &self.d_next_tokens[0], self.stream);
+            } else {
+                self.dbank_use = self.cpu_moe_layers != 0 and (self.dbank_layer >= 0 or self.dcache_n > 0);
+                cuda.squid_launch_dspark_draft(w.embed.?, w.embed_norm.?, &w.dspark, self.d_anchor, self.d_pos, @intCast(num_drafts), &self.ds_k_cache, &self.ds_v_cache, &ds_ks_const, &ds_vs_const, &self.ds_kv_cap, self.ds_ring_sink, @intFromEnum(self.kv_format), self.split_buf, self.ds_f_ring.?, self.ds_ws, self.d_drafts, null, self.stream);
+                cuda.squid_launch_assemble_verify_tokens(self.d_anchor, self.d_drafts, self.d_tokens, @intCast(num_drafts), self.stream);
+                self.record_target_forward(batch, true, true);
+                cuda.squid_launch_spec_verify(self.d_next_tokens, self.d_drafts, batch, self.d_accepted, self.d_num_acc, self.d_pos, self.d_anchor, self.stream);
+                self.dbank_use = false;
+            }
         }
         tiger.assert_cuda(cuda.squid_cuda_event_record(ev1, self.stream));
-        tiger.assert_cuda(cuda.squid_cuda_event_sync(ev1));
+        self.queue_cpu_moe_err_check();
+        tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+        self.assert_cpu_moe_ok("bench_step_at_pos");
 
         var elapsed_ms: f32 = 0.0;
         tiger.assert_cuda(cuda.squid_cuda_event_elapsed_ms(&elapsed_ms, ev0, ev1));

@@ -13,12 +13,12 @@ Generated from the `8gb-port` full-codebase audit (`00b8e6c`).
 | Phase | Scope | Done / Total |
 |---|---|---:|
 | **Phase 1** | Critical Correctness, Corruption, Hangs & Races (Engine / CUDA / CPU MoE) | 7 / 7 |
-| **Phase 2** | High-Severity Engine, CUDA & CPU MoE Bugs | 0 / 10 |
+| **Phase 2** | High-Severity Engine, CUDA & CPU MoE Bugs | 10 / 10 |
 | **Phase 3** | HTTP/SSE Server & Tokenizer Crashes, Security & Parsing | 0 / 9 |
 | **Phase 4** | PrefixStore Persistence & Vision Pipeline Hardening | 0 / 5 |
 | **Phase 5** | Medium / Low Correctness, Precision & Portability Fixes | 0 / 11 |
 | **Phase 6** | Automated Tests, Refactoring & Doc Sync | 0 / 4 |
-| **Total** | | **7 / 46** |
+| **Total** | | **17 / 46** |
 
 ---
 
@@ -70,61 +70,61 @@ Generated from the `8gb-port` full-codebase audit (`00b8e6c`).
 
 ## Phase 2 — High-Severity Engine, CUDA & CPU MoE Bugs
 
-- [ ] **R08** `[High]` **BasinKV drops attention sinks & every tail-exiting block for 1 step during decode**
+- [x] **R08** `[High]` **BasinKV drops attention sinks & every tail-exiting block for 1 step during decode** — fixed in `cuda/kernels_basin.cu` (compute `elig_end` for `pos0 + B` clamped to `pos0 >> 4` in both `basin_quest_score_kernel` and `basin_select_evict_rebind_kernel`, and guard `g2c[slot] < elig_blks` in `global_attn_bulk_splitk_basin_kernel` to prevent double-counting on rejected speculative drafts); verified via greedy `--kv-basin` vs dense `--kv q4` across `pos = 1030..1110` (80/80 bit-identical tokens across block 0–4 tail exits).
   - **Where:** `cuda/kernels_basin.cu:169-175,276-282,612-625`; `src/engine.zig:5076-5145`
   - **Problem:** `basin_lookahead` runs *after* `global_attn_bulk_splitk_basin_kernel` using the current `*d_pos`, so when `*d_pos` crosses `1039 + 16*k` (including `1039` when BOS/sinks exit the local tail), the exiting block is absent from both local tail and `hot_k/v` for 1 step.
   - **Fix:** Compute `elig_end` inside `basin_lookahead` for the next step's position (`pos0 + batch_size`, clamped to sealed blocks) so newly exiting blocks are pre-admitted before leaving the tail.
   - **Verify:** Run teacher-forced NLL / greedy check across `pos = 1030..1100` comparing BasinKV against dense Q4.
 
-- [ ] **R09** `[High]` **BasinKV live prefix hit with `session_len < 128` reads uninitialized `basin_host_*`**
+- [x] **R09** `[High]` **BasinKV live prefix hit with `session_len < 128` reads uninitialized `basin_host_*`** — fixed in `src/engine.zig` (flush partial tail via `basin_flush_partial_tail` on `< 128`-token prefill/decode completions when checkpoints are skipped and on `live_matched_live` prefix hits); verified via `serve --kv-basin` 70-token request followed by 171-token request sharing the 70-token prefix (100% bit-identical greedy output vs cold 171-token prefill).
   - **Where:** `src/engine.zig:3175-3178`, `src/engine.zig:3391-3393`, `src/engine.zig:3756-3760`, `src/engine.zig:4284-4300`
   - **Problem:** Checkpoints are skipped for `< 128` tokens, leaving `pos & 15` trailing tokens unflushed in the VRAM tail ring. A subsequent live-hit prefill reads uninitialized `basin_host_*` and seals it into Quest INT8.
   - **Fix:** Flush partial tail into `basin_host_*` when finishing a BasinKV request or before `prefill_chunk_batched` on a live hit.
   - **Verify:** In `serve` with `--kv-basin`, send a 70-token request followed by a 150-token request sharing the first 70 tokens; compare greedy output against cold 150-token prefill.
 
-- [ ] **R10** `[High]` **Warp-divergence UB/deadlock in `half_warp_sum` (`0xffffffffu` mask) for odd `N` / `draft_vocab_size`**
+- [x] **R10** `[High]` **Warp-divergence UB/deadlock in `half_warp_sum` (`0xffffffffu` mask) for odd `N` / `draft_vocab_size`** — fixed in `cuda/kernels_common.cuh` (use `%laneid`-derived subgroup masks in `half_warp_sum` and `quarter_warp_sum`); verified with odd `V = 104447` under `compute-sanitizer --tool synccheck` and `--tool memcheck` (0 errors).
   - **Where:** `cuda/kernels_common.cuh:272-278`; `cuda/kernels_dspark.cu:487,518,700,710`; `cuda/kernels_gemv.cu:48,88,184,224,360,417,918,1001`
   - **Problem:** `half_warp_sum` uses `0xffffffffu`, while callers early-return lanes `16..31` on odd `N` / `V`.
   - **Fix:** Use `const unsigned mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;` in `half_warp_sum`.
   - **Verify:** Test DSpark with an odd-sized draft vocab (e.g., `104447`) under `compute-sanitizer`.
 
-- [ ] **R11** `[High]` **`SQUID_DECODE_CACHE_LAZY=1` + `--mtp > 0` shares `self.aux_stream` with `dspark_commit`**
+- [x] **R11** `[High]` **`SQUID_DECODE_CACHE_LAZY=1` + `--mtp > 0` shares `self.aux_stream` with `dspark_commit`** — fixed in `src/engine.zig` (allocated dedicated `dcache_copy_stream` for lazy decode-cache H2D uploads, synced & destroyed in `deinit()`); verified via `--mtp 7` + `SQUID_DECODE_CACHE_LAZY=1` + `DEMOTE=300` both graphed and `--no-graph` with clean overlap and zero capture errors.
   - **Where:** `src/engine.zig:1417-1464`, `src/engine.zig:3433-3440`, `src/engine.zig:3956-3985`, `src/engine.zig:5412-5449`
   - **Problem:** Lazy decode-cache H2D uploads and `dspark_commit` share `aux_stream`, causing stalls in `prefill_tail_cpu`/`--no-graph` and risking stream-capture interference during first speculative graph capture.
   - **Fix:** Allocate a dedicated `dcache_copy_stream` for lazy decode-cache H2D transfers (destroyed in `deinit()`).
   - **Verify:** Run `--mtp 7` with `SQUID_DECODE_CACHE_LAZY=1` both graphed and `--no-graph`; verify no capture errors and clean overlap.
 
-- [ ] **R12** `[High]` **DSpark Layer 1 attends to rejected draft tokens when `SQUID_DSPARK_RING=0` and `p > 65536`**
+- [x] **R12** `[High]` **DSpark Layer 1 attends to rejected draft tokens when `SQUID_DSPARK_RING=0` and `p > 65536`** — fixed in `cuda/kernels_dspark.cu` (reserve `MTP_BLOCK_SIZE` guard slots in non-ring wrap-around path and unify `ring_sink > 0 && cap > ring_sink + MTP_BLOCK_SIZE` between store and attend kernels); verified via GPU kernel test (`cap=64, p=65, n_acc=1` with poisoned rejected slots `1..7` and `ring_sink=60, cap=64` fallback) under `compute-sanitizer` (0 errors, exact window & `avg_v=1.0000`).
   - **Where:** `cuda/kernels_dspark.cu:79-82`, `cuda/kernels_dspark.cu:252-270`; `src/engine.zig:211`
   - **Problem:** Without DraftRing at `ctx > 512K`, `cap = 65536` has no guard slots, so rejected draft tokens overwrite the oldest attended slots. Also mismatched `RING_SINK` condition when `ring_sink < cap <= ring_sink + MTP_BLOCK_SIZE`.
   - **Fix:** Reserve `MTP_BLOCK_SIZE` guard slots in the non-ring wrap-around path (attend `cap - MTP_BLOCK_SIZE` slots when `p_new > cap - MTP_BLOCK_SIZE`) and unify the `RING_SINK` predicate between store and attend kernels.
   - **Verify:** Verify DSpark attention window bounds when `p > cap` with `n_acc = 1`.
 
-- [ ] **R13** `[High]` **`bench_step_at_pos` (`longctx`) broken for `--kv-basin`, `--no-graph`, and `B > 1` KV-tail guard**
+- [x] **R13** `[High]` **`bench_step_at_pos` (`longctx`) broken for `--kv-basin`, `--no-graph`, and `B > 1` KV-tail guard** — fixed in `src/engine.zig` (zero/seal/prime BasinKV host+hot slabs at `sim_pos`, guard `sim_pos + iterations * step_toks + 8`, and support ungraphed fallback when `!self.use_graphs`); verified via `squid5090 longctx` with `--kv-basin --ctx 131072`, `--kv-basin --ctx 32768 --no-graph`, and `--kv q4 --ctx 32768` (KV-tail slots active).
   - **Where:** `src/engine.zig:4670-4772`
   - **Problem:** Under `--kv-basin`, `basin_host_*`/`basin_idx_*` are never zeroed or primed (`basin_seal_and_prime`); line 4744 panics on `.?` under `--no-graph`; line 4682 under-guards KV-tail slots for `num_drafts > 0`.
   - **Fix:** Zero/prime BasinKV state at `sim_pos`, guard `sim_pos + iterations * (num_drafts + 1) + 8`, and support ungraphed fallback when `!self.use_graphs`.
   - **Verify:** Run `squid5090 longctx` with `--kv-basin` and with `--no-graph`.
 
-- [ ] **R14** `[High]` **Inverted shutdown order & missing `self.stream` sync in `Engine.deinit()`**
+- [x] **R14** `[High]` **Inverted shutdown order & missing `self.stream` sync in `Engine.deinit()`** — fixed in `src/engine.zig` (drain `stream`, `aux_stream`, `basin_stream`, and `dcache_copy_stream`, then stop CPU MoE threads via `deinit_cpu_moe()` before freeing `dcache_demote_host` and host/device buffers); verified via 3/3 immediate `SIGTERM` cycles right after generation under `SQUID_DECODE_CACHE_DEMOTE=300` + `LAZY=1` (`rc=0`, clean teardown).
   - **Where:** `src/engine.zig:2310-2355`, `src/engine.zig:3769-3770`
   - **Problem:** `deinit()` never syncs `self.stream` (in-flight async `dcache_*_restore`) and frees `dcache_demote_host` before stopping CPU MoE worker threads that hold raw pointers into it.
   - **Fix:** Sync `self.stream`, `self.aux_stream`, `self.basin_stream` (and `dcache_copy_stream` once added), then call `self.deinit_cpu_moe()`, then free host/device buffers.
   - **Verify:** Send `SIGTERM` immediately after a generation completes under `SQUID_DECODE_CACHE_DEMOTE=300` and verify clean exit with no hang or fault.
 
-- [ ] **R15** `[High]` **GPU timeout flag (`cpu_moe_ctr[1]`) never checked during inference**
+- [x] **R15** `[High]` **GPU timeout flag (`cpu_moe_ctr[1]`) never checked during inference** — fixed in `cuda/kernels_cpumoe.cu` (skip copying/adding stale `sh->y`/`sh->mt_y` on timeout and short-circuit subsequent visits when `*err != 0`) and `src/engine.zig` (poll `cpu_moe_ctr[1]` via pinned `h_cpu_moe_err` in `generate()`, `prefill_tail_cpu()`, `bench_step_at_pos()`, and `check_cpu_moe()`, failing loudly on timeout); verified via standalone GPU stalled-worker timeout test (`err=1`, `out` uncorrupted, immediate short-circuit on subsequent visits).
   - **Where:** `cuda/kernels_cpumoe.cu:66-78,273-297,324-339`; `src/engine.zig:2287`
   - **Problem:** On 10 s CPU timeout, GPU wait kernels still add stale `sh->y` into activations and `engine.zig` never checks `cpu_moe_ctr[1]` outside `check_cpu_moe()`.
   - **Fix:** Skip adding stale `sh->y` on timeout in CUDA wait kernels and check `cpu_moe_ctr[1]` after sync in `generate()` / `bench()`, logging/failing loudly.
   - **Verify:** Simulate a stalled worker and confirm error detection rather than silent corruption.
 
-- [ ] **R16** `[High]` **Missing `__attribute__((target(...)))` in `cpu_moe.c` breaks portable builds & scalar fallback**
+- [x] **R16** `[High]` **Missing `__attribute__((target(...)))` in `cpu_moe.c` breaks portable builds & scalar fallback** — fixed in `cpu/cpu_moe.c` (added pure-C IEEE-754 `f16_to_f32_scalar`/`f32_to_f16_scalar` with runtime CPUID-gated `target("f16c")` dispatch, `quant_block_v_*_ptr` wrappers, `mwaitx_once` helper, and scalar fallback in standalone bench); verified compiling cleanly under both `gcc -O3 -march=x86-64 -Wall -Wextra` and `zig cc -O3 -march=x86_64 -Wall -Wextra`, with 0/65,536 `f16_to_f32` and 0/200,000+ `f32_to_f16` mismatches vs F16C under ASan+UBSan.
   - **Where:** `cpu/cpu_moe.c:80-81`, `cpu/cpu_moe.c:559`, `cpu/cpu_moe.c:595-597`, `cpu/cpu_moe.c:1518,1789`
   - **Problem:** Untargeted `f16_to_f32`/`f32_to_f16` call F16C intrinsics and untargeted `phase_up` calls `_mm512_loadu_ps`.
   - **Fix:** Isolate F16C / AVX-512 code behind explicit `target(...)` functions with pure C scalar fallbacks.
   - **Verify:** Compile `cpu_moe.c` with `-march=x86-64` (no AVX-512/F16C flags) and run the scalar fallback test.
 
-- [ ] **R17** `[High]` **"Never fault" fallback to layer 0 in `cpu_moe.c` segfaults when layer 0 is in VRAM**
+- [x] **R17** `[High]` **"Never fault" fallback to layer 0 in `cpu_moe.c` segfaults when layer 0 is in VRAM** — fixed in `cpu/cpu_moe.c` (added `layer_ready()` checking all 4 weight pointers; on invalid/unregistered layer, zero outputs and release-publish `resp_seq` early in `handle_request`, `handle_multi`, and `cpu_moe_reference`); verified under ASan+UBSan with unregistered and partially-registered layers while layer 0 is `NULL`.
   - **Where:** `cpu/cpu_moe.c:1073`, `cpu/cpu_moe.c:1108`
   - **Problem:** Invalid/unregistered layer requests redirect to `layer = 0`, whose pointers are `NULL` when layer 0 is VRAM-resident; also only `w13_codes` is checked.
   - **Fix:** Check all 4 weight pointers (`w13_codes`, `w13_scales`, `w2_codes`, `w2_scales`); on invalid layer, zero output `y` and publish `resp_seq` early instead of redirecting to layer 0.
