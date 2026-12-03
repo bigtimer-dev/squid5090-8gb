@@ -1402,9 +1402,13 @@ route_select_and_group_kernel(
             cand = min(cand, __shfl_xor_sync(0xffffffffu, cand, off));
         }
         float sel = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (lane + 32 * i == cand) { sel = sc[i]; bi[i] = -1e30f; }
+        if (cand < NUM_EXPERTS) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (lane + 32 * i == cand) { sel = sc[i]; bi[i] = -1e30f; }
+            }
+        } else {
+            cand = k;
         }
         chosen[k] = warp_sum(sel);
         winners[k] = cand;
@@ -1583,9 +1587,13 @@ route_fused_b1_kernel(
             cand = min(cand, __shfl_xor_sync(0xffffffffu, cand, off));
         }
         float sel = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (lane + 32 * i == cand) { sel = sc[i]; bi[i] = -1e30f; }
+        if (cand < NUM_EXPERTS) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (lane + 32 * i == cand) { sel = sc[i]; bi[i] = -1e30f; }
+            }
+        } else {
+            cand = k;
         }
         chosen[k] = warp_sum(sel);   // butterfly: the same value in every lane
         winners[k] = cand;
@@ -1977,9 +1985,9 @@ ctrl_split_up_kernel(MutPtr3 xs, CtrlNVFP4Ptr3 cws, BF16Ptr3 post_norms, MutPtr3
     }
 
     // 4. The last block to finish: output RMS norm in the original order, then all outputs.
+    __threadfence();
     __syncthreads();
     if (tid == 0) {
-        __threadfence();
         unsigned int prev = atomicAdd(&g_ctrl_split.done[s], 1u);
         s_last = (prev == gridDim.x - 1);
     }
