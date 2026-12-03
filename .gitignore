@@ -18,6 +18,7 @@ models/
 work/
 *.safetensors
 *.bin
+!tools/decode-cache/*.bin
 
 # OS / editor noise
 .DS_Store

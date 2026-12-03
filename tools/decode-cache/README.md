@@ -1,6 +1,6 @@
 # Decode-cache routing prior
 
-`inkling-2-mini-routing-prior.bin` seeds `SQUID_DECODE_CACHE`. It holds little-endian u32 counts, `[24 layers][128 experts]`, of how often each expert was routed while decoding. A loop layer counts once per visit, so three times per token.
+`inkblot-2-mini-routing-prior.bin` (for `Ex0bit/Inkblot-2-mini`) and `inkling-2-mini-routing-prior.bin` (for base `Inkling-2-Mini`) seed `SQUID_DECODE_CACHE`. Each file holds little-endian u32 counts, `[24 layers][128 experts]`, of how often each expert was routed while decoding. A loop layer counts once per visit, so three times per token.
 
 It was recorded from these 7 prompts, about 512 greedy tokens each (3676 tokens in all), on the uncensored model:
 

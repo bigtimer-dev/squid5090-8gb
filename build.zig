@@ -5,12 +5,20 @@ pub fn build(b: *std.Build) void {
 
     // Default to .fast (ReleaseFast) so plain `zig build` produces a full-speed
     // inference binary (TigerStyle's 243 release-active assertions remain enabled).
-    const optimize: std.builtin.Optimize = b.option(
+    // `zig build test` defaults to .debug unless -Doptimize=... is explicitly passed.
+    const user_optimize = b.option(
         std.builtin.Optimize,
         "optimize",
-        "Optimization mode: fast (default), safe, small, debug",
-    ) orelse switch (b.graph.release_mode) {
+        "Optimization mode: fast (default for exe), safe, small, debug",
+    );
+    const optimize: std.builtin.Optimize = user_optimize orelse switch (b.graph.release_mode) {
         .off, .any, .fast => .fast,
+        .safe => .safe,
+        .small => .small,
+    };
+    const test_optimize: std.builtin.Optimize = user_optimize orelse switch (b.graph.release_mode) {
+        .off => .debug,
+        .any, .fast => .fast,
         .safe => .safe,
         .small => .small,
     };
@@ -139,4 +147,22 @@ pub fn build(b: *std.Build) void {
     longctx_cmd.addPassthruArgs();
     const longctx_step = b.step("longctx", "Run long-context scaling sweep (up to 1M tokens)");
     longctx_step.dependOn(&longctx_cmd.step);
+
+    // `zig build test`: fast, GPU-free unit tests (no nvcc / CUDA link required).
+    const test_module = b.createModule(.{
+        .root_source_file = b.path("src/unit_tests.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .link_libc = true,
+    });
+    test_module.addCSourceFile(.{ .file = b.path("cpu/image_decode.c"), .flags = &.{ "-O2", "-std=gnu11" } });
+    test_module.linkSystemLibrary("png16", .{});
+    test_module.linkSystemLibrary("turbojpeg", .{});
+    test_module.linkSystemLibrary("webp", .{});
+    const unit_tests = b.addTest(.{
+        .root_module = test_module,
+    });
+    const run_unit_tests = b.addRunArtifact(unit_tests);
+    const test_step = b.step("test", "Run fast GPU-free unit tests");
+    test_step.dependOn(&run_unit_tests.step);
 }

@@ -77,7 +77,7 @@ pub const StopList = struct {
         self.count += 1;
     }
 
-    fn find_first(self: *const StopList, haystack: []const u8) ?usize {
+    pub fn find_first(self: *const StopList, haystack: []const u8) ?usize {
         var best: ?usize = null;
         var i: usize = 0;
         while (i < self.count) : (i += 1) {
@@ -2268,7 +2268,7 @@ fn send_sse_headers(fd: i32) bool {
         "Connection: close\r\n\r\n");
 }
 
-fn valid_utf8_prefix_len(s: []const u8) usize {
+pub fn valid_utf8_prefix_len(s: []const u8) usize {
     const n = s.len;
     if (n == 0) return 0;
     const check = @min(n, 3);
@@ -2313,7 +2313,7 @@ fn eql_ignore_case(a: []const u8, b: []const u8) bool {
     return true;
 }
 
-fn clamp_i64_to_i32(v: i64, lo: i32, hi: i32) i32 {
+pub fn clamp_i64_to_i32(v: i64, lo: i32, hi: i32) i32 {
     if (v < @as(i64, lo)) return lo;
     if (v > @as(i64, hi)) return hi;
     return @intCast(v);
