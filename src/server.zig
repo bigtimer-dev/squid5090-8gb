@@ -25,14 +25,25 @@ const stop_sequences_max: usize = 8;
 const stop_sequence_max_bytes: usize = 64;
 const tool_calls_max: usize = 16;
 
-var g_stop_requested: bool = false;
-var g_listen_fd: i32 = -1;
+var g_stop_requested = std.atomic.Value(bool).init(false);
+var g_stop_pipe_wr = std.atomic.Value(i32).init(-1);
 
-fn handle_signal(_: i32) callconv(.c) void {
-    g_stop_requested = true;
-    const fd = g_listen_fd;
-    g_listen_fd = -1;
-    if (fd >= 0) _ = tiger.close(fd);
+fn handle_signal(_: std.posix.SIG) callconv(.c) void {
+    g_stop_requested.store(true, .release);
+    const wr_fd = g_stop_pipe_wr.load(.acquire);
+    if (wr_fd >= 0) {
+        const b: [1]u8 = .{1};
+        _ = tiger.write(wr_fd, &b, 1);
+    }
+}
+
+fn env_timeout_seconds(name: [*:0]const u8, default_s: i64) i64 {
+    const raw_z = tiger.getenv(name) orelse return default_s;
+    const raw = std.mem.span(raw_z);
+    const parsed = std.fmt.parseInt(i64, raw, 10) catch return default_s;
+    if (parsed < 1) return 1;
+    if (parsed > 3600) return 3600;
+    return parsed;
 }
 
 pub const ServerConfig = struct {
@@ -52,7 +63,7 @@ pub const ServerConfig = struct {
     disable_prefix_disk: bool = false,
 };
 
-const StopList = struct {
+pub const StopList = struct {
     count: usize = 0,
     lengths: [stop_sequences_max]usize = @splat(0),
     storage: [stop_sequences_max][stop_sequence_max_bytes]u8 = undefined,
@@ -321,15 +332,47 @@ pub fn run_openai_server(
     tiger.assert(config.port > 0);
     tiger.assert(config.context_tokens_max >= 64);
 
-    _ = tiger.signal(tiger.SIGPIPE, tiger.SIG_IGN);
-    _ = tiger.signal(tiger.SIGINT, handle_signal);
-    _ = tiger.signal(tiger.SIGTERM, handle_signal);
+    g_stop_requested.store(false, .release);
 
-    const listen_fd: i32 = tiger.socket(tiger.AF_INET, tiger.SOCK_STREAM, 0);
+    var stop_pipe: [2]i32 = .{ -1, -1 };
+    if (tiger.pipe2(&stop_pipe, tiger.O_NONBLOCK | tiger.O_CLOEXEC) != 0) {
+        tiger.print_stderr("[server] Failed to create signal wakeup pipe\n", .{});
+        return 1;
+    }
+    g_stop_pipe_wr.store(stop_pipe[1], .release);
+
+    const ign_sa: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    const stop_sa: std.posix.Sigaction = .{
+        .handler = .{ .handler = handle_signal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0, // Explicitly no SA_RESTART so blocking syscalls wake cleanly
+    };
+    const dfl_sa: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.PIPE, &ign_sa, null);
+    std.posix.sigaction(std.posix.SIG.INT, &stop_sa, null);
+    std.posix.sigaction(std.posix.SIG.TERM, &stop_sa, null);
+    defer {
+        std.posix.sigaction(std.posix.SIG.INT, &dfl_sa, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &dfl_sa, null);
+        g_stop_pipe_wr.store(-1, .release);
+        _ = tiger.close(stop_pipe[0]);
+        _ = tiger.close(stop_pipe[1]);
+    }
+
+    const listen_fd: i32 = tiger.socket(tiger.AF_INET, tiger.SOCK_STREAM | tiger.SOCK_NONBLOCK | tiger.SOCK_CLOEXEC, 0);
     if (listen_fd < 0) {
         tiger.print_stderr("[server] Failed to create socket\n", .{});
         return 1;
     }
+    defer _ = tiger.close(listen_fd);
 
     var reuse: i32 = 1;
     _ = tiger.setsockopt(listen_fd, tiger.SOL_SOCKET, tiger.SO_REUSEADDR, @ptrCast(&reuse), @sizeOf(i32));
@@ -347,23 +390,24 @@ pub fn run_openai_server(
         const rc = tiger.inet_pton(tiger.AF_INET, @ptrCast(&host_z_buf), &addr.sin_addr);
         if (rc != 1) {
             tiger.print_stderr("[server] Invalid bind host '{s}'\n", .{config.host});
-            _ = tiger.close(listen_fd);
             return 1;
         }
     }
 
     if (tiger.bind(listen_fd, &addr, @sizeOf(tiger.SockaddrIn)) < 0) {
         tiger.print_stderr("[server] Failed to bind {s}:{d}\n", .{ config.host, config.port });
-        _ = tiger.close(listen_fd);
         return 1;
     }
     if (tiger.listen(listen_fd, 128) < 0) {
         tiger.print_stderr("[server] Failed to listen\n", .{});
-        _ = tiger.close(listen_fd);
         return 1;
     }
 
-    g_listen_fd = listen_fd;
+    const recv_timeout_s: i64 = env_timeout_seconds("SQUID_HTTP_RECV_TIMEOUT_S", 10);
+    const send_timeout_s: i64 = env_timeout_seconds("SQUID_HTTP_SEND_TIMEOUT_S", 30);
+    const recv_tv: tiger.Timeval = .{ .tv_sec = recv_timeout_s, .tv_usec = 0 };
+    const send_tv: tiger.Timeval = .{ .tv_sec = send_timeout_s, .tv_usec = 0 };
+
     engine.enable_prefix_cache_with_options(config.cache_dir, config.disable_prefix_disk);
     var buffers = ServerBuffers.init();
     defer buffers.deinit();
@@ -375,63 +419,81 @@ pub fn run_openai_server(
         .{ config.host, config.port, config.model_name, config.context_tokens_max, config.default_mtp },
     );
 
-    while (!g_stop_requested) {
+    var pfds = [2]tiger.PollFd{
+        .{ .fd = listen_fd, .events = tiger.POLLIN, .revents = 0 },
+        .{ .fd = stop_pipe[0], .events = tiger.POLLIN, .revents = 0 },
+    };
+
+    while (!g_stop_requested.load(.acquire)) {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        const prc: i32 = tiger.poll(&pfds, pfds.len, -1);
+        if (prc < 0) {
+            if (tiger.get_errno() == tiger.EINTR) continue;
+            break;
+        }
+        if (g_stop_requested.load(.acquire) or (pfds[1].revents & tiger.POLLIN) != 0) break;
+        if ((pfds[0].revents & tiger.POLLIN) == 0) continue;
+
         const client_fd: i32 = tiger.accept(listen_fd, null, null);
         if (client_fd < 0) {
-            if (g_stop_requested) break;
-            if (tiger.get_errno() == tiger.EINTR) continue;
+            const err = tiger.get_errno();
+            if (err == tiger.EINTR or err == tiger.EAGAIN or err == tiger.EWOULDBLOCK) continue;
             continue;
         }
         var nodelay: i32 = 1;
         _ = tiger.setsockopt(client_fd, tiger.IPPROTO_TCP, tiger.TCP_NODELAY, @ptrCast(&nodelay), @sizeOf(i32));
+        _ = tiger.setsockopt(client_fd, tiger.SOL_SOCKET, tiger.SO_RCVTIMEO, @ptrCast(&recv_tv), @sizeOf(tiger.Timeval));
+        _ = tiger.setsockopt(client_fd, tiger.SOL_SOCKET, tiger.SO_SNDTIMEO, @ptrCast(&send_tv), @sizeOf(tiger.Timeval));
 
-        handle_connection(client_fd, engine, tokenizer, &config, &buffers, &prng_state);
+        handle_connection(client_fd, engine, tokenizer, &config, &buffers, &prng_state, recv_timeout_s);
         _ = tiger.close(client_fd);
     }
 
-    const rem_fd = g_listen_fd;
-    g_listen_fd = -1;
-    if (rem_fd >= 0) _ = tiger.close(rem_fd);
     engine.flush_prefix_store();
     tiger.print_stdout("[server] Shutdown complete.\n", .{});
     return 0;
 }
 
-const ParsedHttp = struct {
+pub const ParsedHttpHeaders = struct {
     method: []const u8,
     path: []const u8,
     auth_header: []const u8,
-    body: []const u8,
+    content_len: usize,
+    expect_continue: bool,
 };
 
-fn read_http_request(fd: i32, buffer: []u8) ?ParsedHttp {
-    tiger.assert(fd >= 0 and buffer.len > 4096);
-    var received: usize = 0;
-    var header_end: ?usize = null;
+pub const HttpParseError = struct {
+    status: u16,
+    message: []const u8,
+    err_type: []const u8,
+};
 
-    var recv_iter: u32 = 0;
-    while (header_end == null and recv_iter < 4096) : (recv_iter += 1) {
-        if (received >= 65536) return null;
-        const n: isize = tiger.recv(fd, buffer[received..].ptr, @min(8192, buffer.len - received), 0);
-        if (n <= 0) {
-            if (n < 0 and tiger.get_errno() == tiger.EINTR) continue;
-            return null;
-        }
-        received += @intCast(n);
-        header_end = std.mem.indexOf(u8, buffer[0..received], "\r\n\r\n");
-    }
-    const hdr_end = header_end orelse return null;
-    const hdr_block = buffer[0..hdr_end];
+pub const HttpHeaderParseResult = union(enum) {
+    ok: ParsedHttpHeaders,
+    err: HttpParseError,
+};
 
+pub fn parse_http_headers(hdr_block: []const u8, body_start: usize, buffer_len: usize) HttpHeaderParseResult {
     const line_end = std.mem.indexOf(u8, hdr_block, "\r\n") orelse hdr_block.len;
     const req_line = hdr_block[0..line_end];
-    const sp1 = std.mem.indexOfScalar(u8, req_line, ' ') orelse return null;
-    const sp2_rel = std.mem.indexOfScalar(u8, req_line[sp1 + 1 ..], ' ') orelse return null;
+    const sp1 = std.mem.indexOfScalar(u8, req_line, ' ') orelse return .{ .err = .{
+        .status = 400,
+        .message = "Malformed HTTP request line",
+        .err_type = "invalid_request_error",
+    } };
+    const sp2_rel = std.mem.indexOfScalar(u8, req_line[sp1 + 1 ..], ' ') orelse return .{ .err = .{
+        .status = 400,
+        .message = "Malformed HTTP request line",
+        .err_type = "invalid_request_error",
+    } };
     const method = req_line[0..sp1];
     const full_path = req_line[sp1 + 1 .. sp1 + 1 + sp2_rel];
     const path = if (std.mem.indexOfScalar(u8, full_path, '?')) |q| full_path[0..q] else full_path;
 
     var content_len: usize = 0;
+    var has_content_length: bool = false;
+    var has_transfer_encoding: bool = false;
     var auth_header: []const u8 = "";
     var expect_continue: bool = false;
 
@@ -444,7 +506,37 @@ fn read_http_request(fd: i32, buffer: []u8) ?ParsedHttp {
             const hname = trim_ascii_ws(line[0..colon]);
             const hval = trim_ascii_ws(line[colon + 1 ..]);
             if (eql_ignore_case(hname, "content-length")) {
-                content_len = std.fmt.parseInt(usize, hval, 10) catch 0;
+                if (has_content_length) {
+                    return .{ .err = .{
+                        .status = 400,
+                        .message = "Duplicate Content-Length header",
+                        .err_type = "invalid_request_error",
+                    } };
+                }
+                if (hval.len == 0) {
+                    return .{ .err = .{
+                        .status = 400,
+                        .message = "Invalid Content-Length header",
+                        .err_type = "invalid_request_error",
+                    } };
+                }
+                for (hval) |ch| {
+                    if (ch < '0' or ch > '9') {
+                        return .{ .err = .{
+                            .status = 400,
+                            .message = "Invalid Content-Length header",
+                            .err_type = "invalid_request_error",
+                        } };
+                    }
+                }
+                content_len = std.fmt.parseInt(usize, hval, 10) catch return .{ .err = .{
+                    .status = 413,
+                    .message = "Content-Length exceeds server limit",
+                    .err_type = "invalid_request_error",
+                } };
+                has_content_length = true;
+            } else if (eql_ignore_case(hname, "transfer-encoding")) {
+                has_transfer_encoding = true;
             } else if (eql_ignore_case(hname, "authorization")) {
                 auth_header = hval;
             } else if (eql_ignore_case(hname, "expect") and eql_ignore_case(hval, "100-continue")) {
@@ -454,33 +546,114 @@ fn read_http_request(fd: i32, buffer: []u8) ?ParsedHttp {
         if (next_rel) |nr| {
             pos = pos + nr + 2;
         } else {
+            pos = hdr_block.len;
             break;
         }
     }
 
-    if (expect_continue) {
-        _ = send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+    if (pos < hdr_block.len) {
+        return .{ .err = .{
+            .status = 431,
+            .message = "Too many HTTP headers",
+            .err_type = "invalid_request_error",
+        } };
+    }
+    if (has_transfer_encoding and has_content_length) {
+        return .{ .err = .{
+            .status = 400,
+            .message = "Conflicting Transfer-Encoding and Content-Length headers",
+            .err_type = "invalid_request_error",
+        } };
+    }
+    if (has_transfer_encoding) {
+        return .{ .err = .{
+            .status = 501,
+            .message = "Transfer-Encoding is not supported",
+            .err_type = "invalid_request_error",
+        } };
+    }
+    if (body_start > buffer_len or content_len > buffer_len - body_start) {
+        return .{ .err = .{
+            .status = 413,
+            .message = "Request body exceeds server limit",
+            .err_type = "invalid_request_error",
+        } };
     }
 
-    const body_start = hdr_end + 4;
-    if (body_start + content_len > buffer.len) return null;
+    return .{ .ok = .{
+        .method = method,
+        .path = path,
+        .auth_header = auth_header,
+        .content_len = content_len,
+        .expect_continue = expect_continue,
+    } };
+}
+
+pub fn verify_bearer_auth(auth_header: []const u8, api_key: []const u8) bool {
+    if (api_key.len == 0) return true;
+    const prefix = "Bearer ";
+    if (auth_header.len < prefix.len or !std.mem.eql(u8, auth_header[0..prefix.len], prefix)) return false;
+    const provided = auth_header[prefix.len..];
+    var prov_digest: [32]u8 = undefined;
+    var key_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(provided, &prov_digest, .{});
+    std.crypto.hash.sha2.Sha256.hash(api_key, &key_digest, .{});
+    const hash_eq = std.crypto.timing_safe.eql([32]u8, prov_digest, key_digest);
+    return hash_eq and (provided.len == api_key.len);
+}
+
+const RawHeaderRead = struct {
+    hdr_end: usize,
+    received: usize,
+};
+
+fn read_http_header_block(fd: i32, buffer: []u8, timeout_s: i64) ?RawHeaderRead {
+    tiger.assert(fd >= 0 and buffer.len > 4096);
+    var received: usize = 0;
+    var header_end: ?usize = null;
+    const deadline_ns: u64 = tiger.clock_monotonic_ns() + @as(u64, @intCast(timeout_s)) * 1_000_000_000;
+
+    var recv_iter: u32 = 0;
+    while (header_end == null and recv_iter < 4096) : (recv_iter += 1) {
+        if (received >= 65536) return null;
+        if (tiger.clock_monotonic_ns() > deadline_ns) return null;
+        const n: isize = tiger.recv(fd, buffer[received..].ptr, @min(8192, buffer.len - received), 0);
+        if (n <= 0) {
+            if (n < 0 and tiger.get_errno() == tiger.EINTR) {
+                if (g_stop_requested.load(.acquire)) return null;
+                continue;
+            }
+            return null;
+        }
+        received += @intCast(n);
+        header_end = std.mem.indexOf(u8, buffer[0..received], "\r\n\r\n");
+    }
+    const hdr_end = header_end orelse return null;
+    return .{ .hdr_end = hdr_end, .received = received };
+}
+
+fn read_http_body(fd: i32, buffer: []u8, body_start: usize, content_len: usize, initial_received: usize, timeout_s: i64) ?[]const u8 {
+    if (body_start > buffer.len or content_len > buffer.len - body_start) return null;
+    const target_end: usize = body_start + content_len;
+    var received: usize = initial_received;
+    const deadline_ns: u64 = tiger.clock_monotonic_ns() + @as(u64, @intCast(timeout_s * 3)) * 1_000_000_000;
+
     var body_iter: u32 = 0;
-    while (received < body_start + content_len and body_iter < 65536) : (body_iter += 1) {
-        const need = body_start + content_len - received;
+    while (received < target_end and body_iter < 1_048_576) : (body_iter += 1) {
+        if (tiger.clock_monotonic_ns() > deadline_ns) return null;
+        const need = target_end - received;
         const n: isize = tiger.recv(fd, buffer[received..].ptr, @min(65536, need), 0);
         if (n <= 0) {
-            if (n < 0 and tiger.get_errno() == tiger.EINTR) continue;
+            if (n < 0 and tiger.get_errno() == tiger.EINTR) {
+                if (g_stop_requested.load(.acquire)) return null;
+                continue;
+            }
             return null;
         }
         received += @intCast(n);
     }
-
-    return .{
-        .method = method,
-        .path = path,
-        .auth_header = auth_header,
-        .body = buffer[body_start .. body_start + content_len],
-    };
+    if (received < target_end) return null;
+    return buffer[body_start..target_end];
 }
 
 fn handle_connection(
@@ -490,10 +663,19 @@ fn handle_connection(
     config: *const ServerConfig,
     buffers: *ServerBuffers,
     prng_state: *u64,
+    recv_timeout_s: i64,
 ) void {
-    const req = read_http_request(fd, buffers.request_buf) orelse return;
+    const raw_hdr = read_http_header_block(fd, buffers.request_buf, recv_timeout_s) orelse return;
+    const body_start = raw_hdr.hdr_end + 4;
+    const hdr = switch (parse_http_headers(buffers.request_buf[0..raw_hdr.hdr_end], body_start, buffers.request_buf.len)) {
+        .ok => |h| h,
+        .err => |e| {
+            send_error_json(fd, e.status, e.message, e.err_type, buffers.response_buf);
+            return;
+        },
+    };
 
-    if (std.mem.eql(u8, req.method, "OPTIONS")) {
+    if (std.mem.eql(u8, hdr.method, "OPTIONS")) {
         _ = send_all(fd, "HTTP/1.1 204 No Content\r\n" ++
             "Access-Control-Allow-Origin: *\r\n" ++
             "Access-Control-Allow-Headers: Authorization, Content-Type\r\n" ++
@@ -502,40 +684,50 @@ fn handle_connection(
         return;
     }
 
-    if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/health")) {
+    if (std.mem.eql(u8, hdr.method, "GET") and std.mem.eql(u8, hdr.path, "/health")) {
         var bw = tiger.ByteWriter.init(buffers.response_buf);
-        bw.append_slice("{\"status\":\"ok\",\"model\":");
-        bw.append_json_escaped(config.model_name);
-        bw.append_fmt(",\"max_context\":{d},\"mtp\":{d},\"engine\":\"squid5090\"}}", .{ config.context_tokens_max, config.default_mtp });
-        send_json_response(fd, 200, bw.slice());
-        return;
-    }
-
-    if (config.api_key.len > 0) {
-        var expected_buf: [256]u8 = undefined;
-        const expected = std.fmt.bufPrint(&expected_buf, "Bearer {s}", .{config.api_key}) catch "";
-        if (!std.mem.eql(u8, req.auth_header, expected)) {
-            send_error_json(fd, 401, "Invalid API key", "authentication_error", buffers.response_buf);
+        const ok = bw.try_append_slice("{\"status\":\"ok\",\"model\":") and
+            bw.try_append_json_escaped(config.model_name) and
+            bw.try_append_fmt(",\"max_context\":{d},\"mtp\":{d},\"engine\":\"squid5090\"}}", .{ config.context_tokens_max, config.default_mtp });
+        if (!ok) {
+            send_error_json(fd, 500, "Response exceeded server buffer capacity", "server_error", buffers.response_buf);
             return;
         }
-    }
-
-    if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/v1/models") or std.mem.eql(u8, req.path, "/models"))) {
-        var bw = tiger.ByteWriter.init(buffers.response_buf);
-        bw.append_slice("{\"object\":\"list\",\"data\":[{\"id\":");
-        bw.append_json_escaped(config.model_name);
-        bw.append_fmt(",\"object\":\"model\",\"created\":{d},\"owned_by\":\"squid5090\",\"max_model_len\":{d}}}]}}", .{ tiger.epoch_seconds(), config.context_tokens_max });
         send_json_response(fd, 200, bw.slice());
         return;
     }
 
-    if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/chat/completions") or std.mem.eql(u8, req.path, "/chat/completions"))) {
-        handle_chat_completions(fd, req.body, engine, tokenizer, config, buffers, prng_state);
+    if (!verify_bearer_auth(hdr.auth_header, config.api_key)) {
+        send_error_json(fd, 401, "Invalid API key", "authentication_error", buffers.response_buf);
         return;
     }
 
-    if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/completions") or std.mem.eql(u8, req.path, "/completions"))) {
-        handle_text_completions(fd, req.body, engine, tokenizer, config, buffers, prng_state);
+    if (hdr.expect_continue and raw_hdr.received < body_start + hdr.content_len) {
+        if (!send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return;
+    }
+
+    const body = read_http_body(fd, buffers.request_buf, body_start, hdr.content_len, raw_hdr.received, recv_timeout_s) orelse return;
+
+    if (std.mem.eql(u8, hdr.method, "GET") and (std.mem.eql(u8, hdr.path, "/v1/models") or std.mem.eql(u8, hdr.path, "/models"))) {
+        var bw = tiger.ByteWriter.init(buffers.response_buf);
+        const ok = bw.try_append_slice("{\"object\":\"list\",\"data\":[{\"id\":") and
+            bw.try_append_json_escaped(config.model_name) and
+            bw.try_append_fmt(",\"object\":\"model\",\"created\":{d},\"owned_by\":\"squid5090\",\"max_model_len\":{d}}}]}}", .{ tiger.epoch_seconds(), config.context_tokens_max });
+        if (!ok) {
+            send_error_json(fd, 500, "Response exceeded server buffer capacity", "server_error", buffers.response_buf);
+            return;
+        }
+        send_json_response(fd, 200, bw.slice());
+        return;
+    }
+
+    if (std.mem.eql(u8, hdr.method, "POST") and (std.mem.eql(u8, hdr.path, "/v1/chat/completions") or std.mem.eql(u8, hdr.path, "/chat/completions"))) {
+        handle_chat_completions(fd, body, engine, tokenizer, config, buffers, prng_state);
+        return;
+    }
+
+    if (std.mem.eql(u8, hdr.method, "POST") and (std.mem.eql(u8, hdr.path, "/v1/completions") or std.mem.eql(u8, hdr.path, "/completions"))) {
+        handle_text_completions(fd, body, engine, tokenizer, config, buffers, prng_state);
         return;
     }
 
@@ -620,19 +812,25 @@ fn handle_chat_completions(
             }
         } else if (std.mem.eql(u8, k, "max_completion_tokens")) {
             if (parse_json_i64_opt(body, &pos)) |v| {
-                max_tokens = @intCast(v);
+                max_tokens = clamp_i64_to_i32(v, 1, std.math.maxInt(i32));
                 has_max_completion_tokens = true;
             }
         } else if (std.mem.eql(u8, k, "max_tokens")) {
             if (parse_json_i64_opt(body, &pos)) |v| {
-                if (!has_max_completion_tokens) max_tokens = @intCast(v);
+                if (!has_max_completion_tokens) max_tokens = clamp_i64_to_i32(v, 1, std.math.maxInt(i32));
             }
         } else if (std.mem.eql(u8, k, "temperature")) {
-            if (parse_json_f64_opt(body, &pos)) |v| req_temp = @floatCast(v);
+            if (parse_json_f64_opt(body, &pos)) |v| {
+                const t: f32 = @floatCast(v);
+                if (std.math.isFinite(t)) req_temp = t;
+            }
         } else if (std.mem.eql(u8, k, "top_p")) {
-            if (parse_json_f64_opt(body, &pos)) |v| req_top_p = @floatCast(v);
+            if (parse_json_f64_opt(body, &pos)) |v| {
+                const p: f32 = @floatCast(v);
+                if (std.math.isFinite(p)) req_top_p = p;
+            }
         } else if (std.mem.eql(u8, k, "top_k")) {
-            if (parse_json_i64_opt(body, &pos)) |v| req_top_k = @intCast(v);
+            if (parse_json_i64_opt(body, &pos)) |v| req_top_k = clamp_i64_to_i32(v, 0, std.math.maxInt(i32));
         } else if (std.mem.eql(u8, k, "seed")) {
             if (parse_json_i64_opt(body, &pos)) |v| {
                 req_seed = @bitCast(v);
@@ -647,7 +845,7 @@ fn handle_chat_completions(
             tokenizer_mod.skip_json_value(body, &pos);
             include_usage = extract_bool_field(body[start..pos], "include_usage");
         } else if (std.mem.eql(u8, k, "mtp")) {
-            if (parse_json_i64_opt(body, &pos)) |v| req_mtp = @intCast(v);
+            if (parse_json_i64_opt(body, &pos)) |v| req_mtp = clamp_i64_to_i32(v, 0, @intCast(constants.mtp_draft_count_max));
         } else if (std.mem.eql(u8, k, "stop")) {
             parse_stop_field(body, &pos, &stops);
         } else {
@@ -662,20 +860,29 @@ fn handle_chat_completions(
         return;
     }
     if (max_tokens < 1) max_tokens = 1;
-    if (req_temp < 0.0) req_temp = 0.0;
-    if (req_top_p <= 0.0 or req_top_p > 1.0) req_top_p = 1.0;
+    if (!std.math.isFinite(req_temp)) req_temp = config.default_temperature;
+    if (!(req_temp >= 0.0)) req_temp = 0.0;
+    if (!(req_top_p > 0.0 and req_top_p <= 1.0)) req_top_p = 1.0;
     if (req_top_k < 0) req_top_k = 0;
     req_mtp = tiger.max_i32(0, tiger.min_i32(@intCast(constants.mtp_draft_count_max), req_mtp));
 
-    // Render Inkling-2-Mini chat template directly into static render_buf!
-    var render_writer = tiger.ByteWriter.init(buffers.render_buf);
+    // Encode Inkling-2-Mini chat template directly into prompt_tokens (control token IDs emitted
+    // directly, untrusted message text encoded with parse_special = false, bounded to context_tokens_max).
+    const prompt_cap: usize = @min(buffers.prompt_tokens.len, @as(usize, config.context_tokens_max));
     var imgs: ImageCollector = .{ .vision = engine.vision, .bytes_buf = buffers.image_bytes, .refs = buffers.images };
-    const sys_prefix_bytes: usize = render_chat_template_zero_alloc(
-        &render_writer,
+    var enc: ChatPromptEncoder = .{
+        .tokenizer = tokenizer,
+        .scratch = &buffers.tok_scratch,
+        .render_buf = buffers.render_buf,
+        .out = buffers.prompt_tokens[0..prompt_cap],
+    };
+    const system_prefix_tokens: u32 = encode_chat_template_zero_alloc(
+        &enc,
         messages_json,
         tools_json,
         effort,
         config.keep_history_thinking,
+        enable_thinking,
         buffers.scratch_str_buf,
         &imgs,
     );
@@ -683,33 +890,15 @@ fn handle_chat_completions(
         send_error_json(fd, 400, msg, "invalid_request_error", buffers.response_buf);
         return;
     }
+    if (enc.err_msg) |msg| {
+        send_error_json(fd, enc.err_status, msg, "invalid_request_error", buffers.response_buf);
+        return;
+    }
     if (imgs.count > 0 and !engine.vision.?.ready()) {
         send_error_json(fd, 500, "The image encoder could not be loaded (see the server log)", "server_error", buffers.response_buf);
         return;
     }
-    if (!enable_thinking) {
-        render_writer.append_slice("<|message_model|><|content_text|>");
-    }
-    if (imgs.count > 0) defuse_stray_placeholders(buffers.render_buf[0..render_writer.length], imgs.ph_offsets[0..imgs.count]);
-    const rendered = render_writer.slice();
-
-    // Encode system+tools prefix first (clean special-token boundary <|end_message|>) to pass exact checkpoint hint!
-    var system_prefix_tokens: u32 = 0;
-    var prompt_len: usize = 0;
-    if (sys_prefix_bytes > 0 and sys_prefix_bytes < rendered.len) {
-        const sys_len = tokenizer.encode_into(rendered[0..sys_prefix_bytes], true, &buffers.tok_scratch, buffers.prompt_tokens);
-        system_prefix_tokens = @intCast(sys_len);
-        const tail_len = tokenizer.encode_into(rendered[sys_prefix_bytes..], true, &buffers.tok_scratch, buffers.prompt_tokens[sys_len..]);
-        prompt_len = sys_len + tail_len;
-    } else {
-        prompt_len = tokenizer.encode_into(rendered, true, &buffers.tok_scratch, buffers.prompt_tokens);
-    }
-    if (imgs.count > 0) {
-        prompt_len = expand_image_placeholders(buffers.prompt_tokens, prompt_len, imgs.refs[0..imgs.count]) orelse {
-            send_error_json(fd, 400, "The images could not be placed in the prompt (too long?)", "invalid_request_error", buffers.response_buf);
-            return;
-        };
-    }
+    const prompt_len: usize = enc.len;
     if (prompt_len == 0 or prompt_len >= config.context_tokens_max) {
         send_error_json(fd, 400, "Prompt empty or exceeds max_context", "invalid_request_error", buffers.response_buf);
         return;
@@ -787,57 +976,66 @@ fn handle_chat_completions(
         const dl: f64 = if (stats.spec_steps > 0) (dec_toks / @as(f64, @floatFromInt(stats.spec_steps))) else 1.0;
 
         var bw = tiger.ByteWriter.init(buffers.response_buf);
-        bw.append_slice("{\"id\":");
-        bw.append_json_escaped(req_id);
-        bw.append_fmt(",\"object\":\"chat.completion\",\"created\":{d},\"model\":", .{created});
-        bw.append_json_escaped(req_model);
-        bw.append_slice(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        if (parser.content_writer.length > 0 or parser.tool_call_count == 0) {
-            bw.append_json_escaped(parser.content_writer.slice());
-        } else {
-            bw.append_slice("null");
+        var ok: bool = bw.try_append_slice("{\"id\":") and
+            bw.try_append_json_escaped(req_id) and
+            bw.try_append_fmt(",\"object\":\"chat.completion\",\"created\":{d},\"model\":", .{created}) and
+            bw.try_append_json_escaped(req_model) and
+            bw.try_append_slice(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        if (ok) {
+            if (parser.content_writer.length > 0 or parser.tool_call_count == 0) {
+                ok = bw.try_append_json_escaped(parser.content_writer.slice());
+            } else {
+                ok = bw.try_append_slice("null");
+            }
         }
-        if (parser.reasoning_writer.length > 0) {
-            bw.append_slice(",\"reasoning_content\":");
-            bw.append_json_escaped(parser.reasoning_writer.slice());
+        if (ok and parser.reasoning_writer.length > 0) {
+            ok = bw.try_append_slice(",\"reasoning_content\":") and
+                bw.try_append_json_escaped(parser.reasoning_writer.slice());
         }
-        if (parser.tool_call_count > 0) {
-            bw.append_slice(",\"tool_calls\":[");
+        if (ok and parser.tool_call_count > 0) {
+            ok = bw.try_append_slice(",\"tool_calls\":[");
             var ti: usize = 0;
-            while (ti < parser.tool_call_count) : (ti += 1) {
-                if (ti > 0) bw.append_byte(',');
+            while (ok and ti < parser.tool_call_count) : (ti += 1) {
+                if (ti > 0) ok = bw.try_append_byte(',');
+                if (!ok) break;
                 const tc = parser.tool_calls[ti];
                 const tname = parser.tool_store_writer.buffer[tc.name_offset .. tc.name_offset + tc.name_len];
                 const targs = parser.tool_store_writer.buffer[tc.args_offset .. tc.args_offset + tc.args_len];
-                bw.append_slice("{\"id\":\"call_");
-                bw.append_slice(&tc.id_hex);
-                bw.append_slice("\",\"type\":\"function\",\"function\":{\"name\":");
-                bw.append_json_escaped(tname);
-                bw.append_slice(",\"arguments\":");
-                bw.append_json_escaped(targs);
-                bw.append_slice("}}");
+                ok = bw.try_append_slice("{\"id\":\"call_") and
+                    bw.try_append_slice(&tc.id_hex) and
+                    bw.try_append_slice("\",\"type\":\"function\",\"function\":{\"name\":") and
+                    bw.try_append_json_escaped(tname) and
+                    bw.try_append_slice(",\"arguments\":") and
+                    bw.try_append_json_escaped(targs) and
+                    bw.try_append_slice("}}");
             }
-            bw.append_byte(']');
+            if (ok) ok = bw.try_append_byte(']');
         }
-        bw.append_slice("},\"finish_reason\":");
-        bw.append_json_escaped(finish_reason);
-        bw.append_fmt("}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prefill_ms\":{d:.2},\"decode_ms\":{d:.2},\"tokens_per_second\":{d:.2},\"cached_tokens\":{d},\"spec_acc_pct\":{d:.1},\"spec_dl\":{d:.2}}}}}", .{
-            stats.prompt_tokens,
-            stats.generated_tokens,
-            stats.prompt_tokens + stats.generated_tokens,
-            stats.cached_tokens,
-            stats.prefill_ms,
-            stats.decode_ms,
-            tps,
-            stats.cached_tokens,
-            acc_pct,
-            dl,
-        });
+        if (ok) {
+            ok = bw.try_append_slice("},\"finish_reason\":") and
+                bw.try_append_json_escaped(finish_reason) and
+                bw.try_append_fmt("}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prefill_ms\":{d:.2},\"decode_ms\":{d:.2},\"tokens_per_second\":{d:.2},\"cached_tokens\":{d},\"spec_acc_pct\":{d:.1},\"spec_dl\":{d:.2}}}}}", .{
+                    stats.prompt_tokens,
+                    stats.generated_tokens,
+                    stats.prompt_tokens + stats.generated_tokens,
+                    stats.cached_tokens,
+                    stats.prefill_ms,
+                    stats.decode_ms,
+                    tps,
+                    stats.cached_tokens,
+                    acc_pct,
+                    dl,
+                });
+        }
 
         tiger.print_stdout(
             "[http] POST /v1/chat/completions prompt={d} (cached={d}) gen={d} temp={d:.2} prefill={d:.1}ms decode={d:.1}ms ({d:.1} tok/s, dl={d:.2})\n",
             .{ stats.prompt_tokens, stats.cached_tokens, stats.generated_tokens, req_temp, stats.prefill_ms, stats.decode_ms, tps, dl },
         );
+        if (!ok) {
+            send_error_json(fd, 500, "Response exceeded server buffer capacity", "server_error", buffers.response_buf);
+            return;
+        }
         send_json_response(fd, 200, bw.slice());
         return;
     }
@@ -1009,20 +1207,34 @@ fn handle_text_completions(
 
         if (std.mem.eql(u8, k, "prompt")) {
             if (pos < body.len and body[pos] == '"') {
-                prompt = tokenizer_mod.parse_json_string(body, &pos, buffers.render_buf) orelse "";
+                const p_start = pos;
+                prompt = tokenizer_mod.parse_json_string(body, &pos, buffers.render_buf) orelse {
+                    if (body.len - p_start > buffers.render_buf.len) {
+                        send_error_json(fd, 413, "Prompt exceeds server render buffer limit", "invalid_request_error", buffers.response_buf);
+                    } else {
+                        send_error_json(fd, 400, "Malformed JSON string in 'prompt'", "invalid_request_error", buffers.response_buf);
+                    }
+                    return;
+                };
             } else {
                 tokenizer_mod.skip_json_value(body, &pos);
             }
         } else if (std.mem.eql(u8, k, "model")) {
             if (tokenizer_mod.parse_json_string(body, &pos, &req_model_buf)) |ms| req_model = ms else tokenizer_mod.skip_json_value(body, &pos);
         } else if (std.mem.eql(u8, k, "max_tokens")) {
-            if (parse_json_i64_opt(body, &pos)) |v| max_tokens = @intCast(v);
+            if (parse_json_i64_opt(body, &pos)) |v| max_tokens = clamp_i64_to_i32(v, 1, std.math.maxInt(i32));
         } else if (std.mem.eql(u8, k, "temperature")) {
-            if (parse_json_f64_opt(body, &pos)) |v| req_temp = @floatCast(v);
+            if (parse_json_f64_opt(body, &pos)) |v| {
+                const t: f32 = @floatCast(v);
+                if (std.math.isFinite(t)) req_temp = t;
+            }
         } else if (std.mem.eql(u8, k, "top_p")) {
-            if (parse_json_f64_opt(body, &pos)) |v| req_top_p = @floatCast(v);
+            if (parse_json_f64_opt(body, &pos)) |v| {
+                const p: f32 = @floatCast(v);
+                if (std.math.isFinite(p)) req_top_p = p;
+            }
         } else if (std.mem.eql(u8, k, "top_k")) {
-            if (parse_json_i64_opt(body, &pos)) |v| req_top_k = @intCast(v);
+            if (parse_json_i64_opt(body, &pos)) |v| req_top_k = clamp_i64_to_i32(v, 0, std.math.maxInt(i32));
         } else if (std.mem.eql(u8, k, "seed")) {
             if (parse_json_i64_opt(body, &pos)) |v| {
                 req_seed = @bitCast(v);
@@ -1033,7 +1245,7 @@ fn handle_text_completions(
         } else if (std.mem.eql(u8, k, "echo")) {
             echo = parse_json_bool(body, &pos);
         } else if (std.mem.eql(u8, k, "mtp")) {
-            if (parse_json_i64_opt(body, &pos)) |v| req_mtp = @intCast(v);
+            if (parse_json_i64_opt(body, &pos)) |v| req_mtp = clamp_i64_to_i32(v, 0, @intCast(constants.mtp_draft_count_max));
         } else if (std.mem.eql(u8, k, "stop")) {
             parse_stop_field(body, &pos, &stops);
         } else {
@@ -1048,12 +1260,21 @@ fn handle_text_completions(
         return;
     }
     if (max_tokens < 1) max_tokens = 1;
-    if (req_temp < 0.0) req_temp = 0.0;
-    if (req_top_p <= 0.0 or req_top_p > 1.0) req_top_p = 1.0;
+    if (!std.math.isFinite(req_temp)) req_temp = config.default_temperature;
+    if (!(req_temp >= 0.0)) req_temp = 0.0;
+    if (!(req_top_p > 0.0 and req_top_p <= 1.0)) req_top_p = 1.0;
     if (req_top_k < 0) req_top_k = 0;
     req_mtp = tiger.max_i32(0, tiger.min_i32(@intCast(constants.mtp_draft_count_max), req_mtp));
 
-    const prompt_len = tokenizer.encode_into(prompt, true, &buffers.tok_scratch, buffers.prompt_tokens);
+    const prompt_cap: usize = @min(buffers.prompt_tokens.len, @as(usize, config.context_tokens_max));
+    const prompt_len = tokenizer.encode_into(prompt, true, &buffers.tok_scratch, buffers.prompt_tokens[0..prompt_cap]) catch |err| {
+        const msg: []const u8 = switch (err) {
+            error.PieceTooLong => "Prompt contains an oversized unbroken token",
+            error.OutputBufferFull => "Prompt exceeds max_context",
+        };
+        send_error_json(fd, 400, msg, "invalid_request_error", buffers.response_buf);
+        return;
+    };
     if (prompt_len == 0 or prompt_len >= config.context_tokens_max) {
         send_error_json(fd, 400, "Prompt exceeds max_context", "invalid_request_error", buffers.response_buf);
         return;
@@ -1104,29 +1325,37 @@ fn handle_text_completions(
         const tps: f64 = if (stats.decode_ms > 0.0) (dec_toks * 1000.0 / stats.decode_ms) else 0.0;
 
         var bw = tiger.ByteWriter.init(buffers.response_buf);
-        bw.append_slice("{\"id\":");
-        bw.append_json_escaped(req_id);
-        bw.append_fmt(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created});
-        bw.append_json_escaped(req_model);
-        bw.append_slice(",\"choices\":[{\"index\":0,\"text\":");
-        if (echo) {
-            var tw = tiger.ByteWriter.init(buffers.scratch_str_buf);
-            _ = tw.try_append_slice(prompt);
-            _ = tw.try_append_slice(parser.content_writer.slice());
-            bw.append_json_escaped(tw.slice());
-        } else {
-            bw.append_json_escaped(parser.content_writer.slice());
+        var ok: bool = bw.try_append_slice("{\"id\":") and
+            bw.try_append_json_escaped(req_id) and
+            bw.try_append_fmt(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created}) and
+            bw.try_append_json_escaped(req_model) and
+            bw.try_append_slice(",\"choices\":[{\"index\":0,\"text\":");
+        if (ok) {
+            if (echo) {
+                var tw = tiger.ByteWriter.init(buffers.scratch_str_buf);
+                _ = tw.try_append_slice(prompt);
+                _ = tw.try_append_slice(parser.content_writer.slice());
+                ok = bw.try_append_json_escaped(tw.slice());
+            } else {
+                ok = bw.try_append_json_escaped(parser.content_writer.slice());
+            }
         }
-        bw.append_slice(",\"logprobs\":null,\"finish_reason\":");
-        bw.append_json_escaped(if (cctx.hit_stop or hit_eos) "stop" else "length");
-        bw.append_fmt("}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prefill_ms\":{d:.2},\"decode_ms\":{d:.2},\"tokens_per_second\":{d:.2}}}}}", .{
-            stats.prompt_tokens,
-            stats.generated_tokens,
-            stats.prompt_tokens + stats.generated_tokens,
-            stats.prefill_ms,
-            stats.decode_ms,
-            tps,
-        });
+        if (ok) {
+            ok = bw.try_append_slice(",\"logprobs\":null,\"finish_reason\":") and
+                bw.try_append_json_escaped(if (cctx.hit_stop or hit_eos) "stop" else "length") and
+                bw.try_append_fmt("}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prefill_ms\":{d:.2},\"decode_ms\":{d:.2},\"tokens_per_second\":{d:.2}}}}}", .{
+                    stats.prompt_tokens,
+                    stats.generated_tokens,
+                    stats.prompt_tokens + stats.generated_tokens,
+                    stats.prefill_ms,
+                    stats.decode_ms,
+                    tps,
+                });
+        }
+        if (!ok) {
+            send_error_json(fd, 500, "Response exceeded server buffer capacity", "server_error", buffers.response_buf);
+            return;
+        }
         send_json_response(fd, 200, bw.slice());
         return;
     }
@@ -1146,14 +1375,14 @@ fn handle_text_completions(
             const d = self.parser.feed(tid);
             if (d.content.len > 0) {
                 var bw = tiger.ByteWriter.init(self.sse_buf);
-                bw.append_slice("data: {\"id\":");
-                bw.append_json_escaped(self.req_id);
-                bw.append_fmt(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{self.created});
-                bw.append_json_escaped(self.req_model);
-                bw.append_slice(",\"choices\":[{\"index\":0,\"text\":");
-                bw.append_json_escaped(d.content);
-                bw.append_slice(",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
-                if (!send_all(self.fd, bw.slice())) {
+                const ok = bw.try_append_slice("data: {\"id\":") and
+                    bw.try_append_json_escaped(self.req_id) and
+                    bw.try_append_fmt(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{self.created}) and
+                    bw.try_append_json_escaped(self.req_model) and
+                    bw.try_append_slice(",\"choices\":[{\"index\":0,\"text\":") and
+                    bw.try_append_json_escaped(d.content) and
+                    bw.try_append_slice(",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
+                if (!ok or !send_all(self.fd, bw.slice())) {
                     self.conn_ok = false;
                     return false;
                 }
@@ -1165,18 +1394,75 @@ fn handle_text_completions(
     const stats = engine.generate(buffers.prompt_tokens[0..prompt_len], gen_limit, @intCast(req_mtp), &.{}, StreamCmplCtx.on_token, @ptrCast(&scctx));
     if (!scctx.conn_ok) return;
     var bw = tiger.ByteWriter.init(buffers.sse_buf);
-    bw.append_slice("data: {\"id\":");
-    bw.append_json_escaped(req_id);
-    bw.append_fmt(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created});
-    bw.append_json_escaped(req_model);
-    bw.append_slice(",\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":");
-    bw.append_json_escaped(if (stats.last_token_id == constants.eos_token_id) "stop" else "length");
-    bw.append_slice("}]}\n\n");
-    _ = send_all(fd, bw.slice());
+    const ok = bw.try_append_slice("data: {\"id\":") and
+        bw.try_append_json_escaped(req_id) and
+        bw.try_append_fmt(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created}) and
+        bw.try_append_json_escaped(req_model) and
+        bw.try_append_slice(",\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":") and
+        bw.try_append_json_escaped(if (stats.last_token_id == constants.eos_token_id) "stop" else "length") and
+        bw.try_append_slice("}]}\n\n");
+    if (ok) _ = send_all(fd, bw.slice());
     _ = send_all(fd, "data: [DONE]\n\n");
 }
 
 const DeltaKind = enum { role, content, reasoning, empty };
+
+fn send_chat_sse_delta_single(
+    fd: i32,
+    sse_buf: []u8,
+    req_id: []const u8,
+    created: i64,
+    req_model: []const u8,
+    kind: DeltaKind,
+    text: []const u8,
+    finish_reason: ?[]const u8,
+    usage: ?engine_mod.GenerateStats,
+) bool {
+    var bw = tiger.ByteWriter.init(sse_buf);
+    var ok: bool = bw.try_append_slice("data: {\"id\":") and
+        bw.try_append_json_escaped(req_id) and
+        bw.try_append_fmt(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created}) and
+        bw.try_append_json_escaped(req_model) and
+        bw.try_append_slice(",\"choices\":[{\"index\":0,\"delta\":{");
+    if (ok) {
+        switch (kind) {
+            .role => {
+                ok = bw.try_append_slice("\"role\":") and bw.try_append_json_escaped(text);
+            },
+            .content => {
+                ok = bw.try_append_slice("\"content\":") and bw.try_append_json_escaped(text);
+            },
+            .reasoning => {
+                ok = bw.try_append_slice("\"reasoning_content\":") and bw.try_append_json_escaped(text);
+            },
+            .empty => {},
+        }
+    }
+    if (ok) {
+        ok = bw.try_append_slice("},\"finish_reason\":");
+        if (ok) {
+            if (finish_reason) |fr| {
+                ok = bw.try_append_json_escaped(fr);
+            } else {
+                ok = bw.try_append_slice("null");
+            }
+        }
+    }
+    if (ok) ok = bw.try_append_slice("}]");
+    if (ok) {
+        if (usage) |st| {
+            ok = bw.try_append_fmt(",\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}", .{
+                st.prompt_tokens,
+                st.generated_tokens,
+                st.prompt_tokens + st.generated_tokens,
+                st.cached_tokens,
+            });
+        }
+    }
+    if (ok) ok = bw.try_append_slice("}\n\n");
+    if (!ok) return false;
+    return send_all(fd, bw.slice());
+}
 
 fn send_chat_sse_delta(
     fd: i32,
@@ -1189,44 +1475,20 @@ fn send_chat_sse_delta(
     finish_reason: ?[]const u8,
     usage: ?engine_mod.GenerateStats,
 ) bool {
-    var bw = tiger.ByteWriter.init(sse_buf);
-    bw.append_slice("data: {\"id\":");
-    bw.append_json_escaped(req_id);
-    bw.append_fmt(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
-    bw.append_json_escaped(req_model);
-    bw.append_slice(",\"choices\":[{\"index\":0,\"delta\":{");
-    switch (kind) {
-        .role => {
-            bw.append_slice("\"role\":");
-            bw.append_json_escaped(text);
-        },
-        .content => {
-            bw.append_slice("\"content\":");
-            bw.append_json_escaped(text);
-        },
-        .reasoning => {
-            bw.append_slice("\"reasoning_content\":");
-            bw.append_json_escaped(text);
-        },
-        .empty => {},
+    const chunk_max: usize = 8192;
+    if ((kind == .content or kind == .reasoning) and text.len > chunk_max and finish_reason == null and usage == null) {
+        var off: usize = 0;
+        while (off < text.len) {
+            const take_max = @min(text.len - off, chunk_max);
+            const raw_slice = text[off .. off + take_max];
+            const valid_n = if (off + take_max < text.len) valid_utf8_prefix_len(raw_slice) else raw_slice.len;
+            const step = if (valid_n > 0) valid_n else raw_slice.len;
+            if (!send_chat_sse_delta_single(fd, sse_buf, req_id, created, req_model, kind, text[off .. off + step], null, null)) return false;
+            off += step;
+        }
+        return true;
     }
-    bw.append_slice("},\"finish_reason\":");
-    if (finish_reason) |fr| {
-        bw.append_json_escaped(fr);
-    } else {
-        bw.append_slice("null");
-    }
-    bw.append_slice("}]");
-    if (usage) |st| {
-        bw.append_fmt(",\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}", .{
-            st.prompt_tokens,
-            st.generated_tokens,
-            st.prompt_tokens + st.generated_tokens,
-            st.cached_tokens,
-        });
-    }
-    bw.append_slice("}\n\n");
-    return send_all(fd, bw.slice());
+    return send_chat_sse_delta_single(fd, sse_buf, req_id, created, req_model, kind, text, finish_reason, usage);
 }
 
 fn send_chat_sse_tool_calls(
@@ -1254,24 +1516,26 @@ fn send_chat_sse_tool_calls(
             const arg_chunk = targs[off .. off + step];
 
             var bw = tiger.ByteWriter.init(sse_buf);
-            bw.append_slice("data: {\"id\":");
-            bw.append_json_escaped(req_id);
-            bw.append_fmt(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
-            bw.append_json_escaped(req_model);
-            if (first) {
-                bw.append_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_", .{ti});
-                bw.append_slice(&tc.id_hex);
-                bw.append_slice("\",\"type\":\"function\",\"function\":{\"name\":");
-                bw.append_json_escaped(tname);
-                bw.append_slice(",\"arguments\":");
-                bw.append_json_escaped(arg_chunk);
-                bw.append_slice("}}]},\"finish_reason\":null}]}\n\n");
-            } else {
-                bw.append_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":", .{ti});
-                bw.append_json_escaped(arg_chunk);
-                bw.append_slice("}}]},\"finish_reason\":null}]}\n\n");
+            var ok: bool = bw.try_append_slice("data: {\"id\":") and
+                bw.try_append_json_escaped(req_id) and
+                bw.try_append_fmt(",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created}) and
+                bw.try_append_json_escaped(req_model);
+            if (ok) {
+                if (first) {
+                    ok = bw.try_append_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_", .{ti}) and
+                        bw.try_append_slice(&tc.id_hex) and
+                        bw.try_append_slice("\",\"type\":\"function\",\"function\":{\"name\":") and
+                        bw.try_append_json_escaped(tname) and
+                        bw.try_append_slice(",\"arguments\":") and
+                        bw.try_append_json_escaped(arg_chunk) and
+                        bw.try_append_slice("}}]},\"finish_reason\":null}]}\n\n");
+                } else {
+                    ok = bw.try_append_fmt(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":", .{ti}) and
+                        bw.try_append_json_escaped(arg_chunk) and
+                        bw.try_append_slice("}}]},\"finish_reason\":null}]}\n\n");
+                }
             }
-            if (!send_all(fd, bw.slice())) return false;
+            if (!ok or !send_all(fd, bw.slice())) return false;
             off += step;
             first = false;
         }
@@ -1279,20 +1543,102 @@ fn send_chat_sse_tool_calls(
     return true;
 }
 
-/// Zero-allocation Inkling-2-Mini chat template renderer operating directly on JSON slices.
-/// Returns `system_prefix_bytes`: the byte offset right after `tools` + leading `system`/`developer`
+/// Direct token encoder for Inkling-2-Mini chat templates.
+/// Emits template control token IDs directly and encodes all untrusted text segments with
+/// `parse_special = false` so user/tool content can never inject special control tokens.
+pub const ChatPromptEncoder = struct {
+    tokenizer: *const tokenizer_mod.Tokenizer,
+    scratch: *tokenizer_mod.TokenizerScratch,
+    render_buf: []u8,
+    out: []i32,
+    len: usize = 0,
+    err_status: u16 = 0,
+    err_msg: ?[]const u8 = null,
+
+    fn failed(self: *const ChatPromptEncoder) bool {
+        return self.err_msg != null;
+    }
+
+    fn fail(self: *ChatPromptEncoder, status: u16, msg: []const u8) void {
+        if (self.err_msg == null) {
+            self.err_status = status;
+            self.err_msg = msg;
+        }
+    }
+
+    fn emit_token(self: *ChatPromptEncoder, token_id: i32) bool {
+        if (self.failed()) return false;
+        if (self.len >= self.out.len) {
+            self.fail(400, "Prompt exceeds max_context");
+            return false;
+        }
+        self.out[self.len] = token_id;
+        self.len += 1;
+        return true;
+    }
+
+    fn emit_text(self: *ChatPromptEncoder, text: []const u8) bool {
+        if (self.failed()) return false;
+        if (text.len == 0) return true;
+        const added = self.tokenizer.encode_into(text, false, self.scratch, self.out[self.len..]) catch |err| {
+            switch (err) {
+                error.OutputBufferFull => self.fail(400, "Prompt exceeds max_context"),
+                error.PieceTooLong => self.fail(400, "Prompt contains an oversized unbroken token"),
+            }
+            return false;
+        };
+        self.len += added;
+        return true;
+    }
+
+    fn emit_thinking_effort(self: *ChatPromptEncoder, effort: []const u8) bool {
+        var eff_buf: [64]u8 = undefined;
+        const eff_text = tokenizer_mod.Tokenizer.format_thinking_effort_text(effort, &eff_buf);
+        return self.emit_token(self.tokenizer.id_message_system) and
+            self.emit_token(self.tokenizer.id_text) and
+            self.emit_text(eff_text) and
+            self.emit_token(self.tokenizer.id_end_message);
+    }
+
+    fn emit_image_placeholders(self: *ChatPromptEncoder, count: u32) ?u32 {
+        if (self.failed()) return null;
+        const n: usize = count;
+        if (n > self.out.len - self.len) {
+            self.fail(400, "The images could not be placed in the prompt (too long?)");
+            return null;
+        }
+        const start: u32 = @intCast(self.len);
+        @memset(self.out[self.len .. self.len + n], vision_mod.placeholder_token);
+        self.len += n;
+        return start;
+    }
+};
+
+/// Zero-allocation Inkling-2-Mini chat template encoder operating directly on JSON slices.
+/// Returns `system_prefix_tokens`: the token offset right after `tools` + leading `system`/`developer`
 /// + `Thinking effort level` blocks (used as a prefix KV cache checkpoint boundary!).
-fn render_chat_template_zero_alloc(
-    out: *tiger.ByteWriter,
+pub fn encode_chat_template_zero_alloc(
+    enc: *ChatPromptEncoder,
     messages_json: []const u8,
     tools_json: []const u8,
     effort: []const u8,
     keep_history_thinking: bool,
+    enable_thinking: bool,
     scratch: []u8,
     imgs: *ImageCollector,
-) usize {
+) u32 {
+    const tok = enc.tokenizer;
+
     if (tools_json.len > 2 and tools_json[0] == '[') {
-        out.append_slice("<|message_system|>tool_declare<|content_xml|>[");
+        if (!enc.emit_token(tok.id_message_system)) return 0;
+        if (!enc.emit_text("tool_declare")) return 0;
+        if (!enc.emit_token(tok.id_content_xml)) return 0;
+
+        var rw = tiger.ByteWriter.init(enc.render_buf);
+        if (!rw.try_append_byte('[')) {
+            enc.fail(413, "Tools definition exceeds server render buffer limit");
+            return 0;
+        }
         var tp: usize = 1;
         var t_iter: u32 = 0;
         var emitted_tools: u32 = 0;
@@ -1308,32 +1654,57 @@ fn render_chat_template_zero_alloc(
                 const ttype = extract_string_field(tool_obj, "type", &type_buf) orelse "function";
                 var tname_buf: [256]u8 = undefined;
                 const tname = extract_string_field(fn_obj, "name", &tname_buf) orelse "";
-                const tdesc = extract_string_field(fn_obj, "description", scratch) orelse "";
+                var tdesc: []const u8 = "";
+                if (extract_raw_field(fn_obj, "description")) |d_raw| {
+                    if (d_raw.len > 0 and d_raw[0] == '"') {
+                        var dp: usize = 0;
+                        tdesc = tokenizer_mod.parse_json_string(d_raw, &dp, scratch) orelse {
+                            if (d_raw.len > scratch.len) {
+                                enc.fail(413, "Tool description exceeds server buffer limit");
+                            } else {
+                                enc.fail(400, "Malformed JSON string in tool description");
+                            }
+                            return 0;
+                        };
+                    }
+                }
                 const tparams = extract_raw_field(fn_obj, "parameters") orelse "{}";
 
-                if (emitted_tools > 0) out.append_byte(',');
-                out.append_slice("{\"description\":");
-                out.append_json_escaped(tdesc);
-                out.append_slice(",\"name\":");
-                out.append_json_escaped(tname);
-                out.append_slice(",\"parameters\":");
-                out.append_slice(tparams);
-                out.append_slice(",\"type\":");
-                out.append_json_escaped(ttype);
-                out.append_byte('}');
+                var ok: bool = true;
+                if (emitted_tools > 0) ok = rw.try_append_byte(',');
+                ok = ok and
+                    rw.try_append_slice("{\"description\":") and
+                    rw.try_append_json_escaped(tdesc) and
+                    rw.try_append_slice(",\"name\":") and
+                    rw.try_append_json_escaped(tname) and
+                    rw.try_append_slice(",\"parameters\":") and
+                    rw.try_append_slice(tparams) and
+                    rw.try_append_slice(",\"type\":") and
+                    rw.try_append_json_escaped(ttype) and
+                    rw.try_append_byte('}');
+                if (!ok) {
+                    enc.fail(413, "Tools definition exceeds server render buffer limit");
+                    return 0;
+                }
                 emitted_tools += 1;
             }
             tokenizer_mod.skip_ws(tools_json, &tp);
             if (tp < tools_json.len and tools_json[tp] == ',') tp += 1;
         }
-        out.append_slice("]<|end_message|>");
+        if (!rw.try_append_byte(']')) {
+            enc.fail(413, "Tools definition exceeds server render buffer limit");
+            return 0;
+        }
+        if (!enc.emit_text(rw.slice())) return 0;
+        if (!enc.emit_token(tok.id_end_message)) return 0;
     }
 
-    var system_prefix_bytes: usize = out.length;
+    var system_prefix_tokens: u32 = @intCast(enc.len);
     var effort_emitted: bool = false;
     var pos: usize = 1; // skip '['
     var msg_iter: u32 = 0;
     while (pos < messages_json.len and msg_iter < 1024) : (msg_iter += 1) {
+        if (enc.failed() or imgs.err != null) return 0;
         tokenizer_mod.skip_ws(messages_json, &pos);
         if (pos >= messages_json.len or messages_json[pos] == ']') break;
         if (messages_json[pos] != '{') {
@@ -1350,21 +1721,21 @@ fn render_chat_template_zero_alloc(
         const role = extract_string_field(msg_obj, "role", &role_buf) orelse "user";
         const is_sys: bool = std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer");
         if (!effort_emitted and !is_sys) {
-            tokenizer_mod.Tokenizer.emit_thinking_effort(out, effort);
+            if (!enc.emit_thinking_effort(effort)) return 0;
             effort_emitted = true;
-            system_prefix_bytes = out.length;
+            system_prefix_tokens = @intCast(enc.len);
         }
 
-        const role_tok: []const u8 = if (std.mem.eql(u8, role, "user"))
-            "<|message_user|>"
+        const role_tok_id: i32 = if (std.mem.eql(u8, role, "user"))
+            tok.id_message_user
         else if (std.mem.eql(u8, role, "assistant"))
-            "<|message_model|>"
+            tok.id_message_model
         else if (is_sys)
-            "<|message_system|>"
+            tok.id_message_system
         else if (std.mem.eql(u8, role, "tool"))
-            "<|message_tool|>"
+            tok.id_message_tool
         else
-            "<|message_user|>";
+            tok.id_message_user;
 
         var name_buf: [128]u8 = undefined;
         var resolved_name: ?[]const u8 = extract_string_field(msg_obj, "name", &name_buf);
@@ -1378,14 +1749,27 @@ fn render_chat_template_zero_alloc(
 
         var has_reasoning: bool = false;
         if (is_assistant and keep_history_thinking) {
-            if (extract_string_field(msg_obj, "reasoning_content", scratch)) |rc| {
-                if (rc.len > 0) {
-                    has_reasoning = true;
-                    out.append_slice(role_tok);
-                    if (resolved_name) |nm| out.append_slice(nm);
-                    out.append_slice("<|content_thinking|>");
-                    out.append_slice(rc);
-                    out.append_slice("<|end_message|>");
+            if (extract_raw_field(msg_obj, "reasoning_content")) |rc_raw| {
+                if (rc_raw.len > 0 and rc_raw[0] == '"') {
+                    var rcp: usize = 0;
+                    const rc = tokenizer_mod.parse_json_string(rc_raw, &rcp, scratch) orelse {
+                        if (rc_raw.len > scratch.len) {
+                            enc.fail(413, "Message reasoning_content exceeds server buffer limit");
+                        } else {
+                            enc.fail(400, "Malformed JSON string in reasoning_content");
+                        }
+                        return 0;
+                    };
+                    if (rc.len > 0) {
+                        has_reasoning = true;
+                        if (!enc.emit_token(role_tok_id)) return 0;
+                        if (resolved_name) |nm| {
+                            if (!enc.emit_text(nm)) return 0;
+                        }
+                        if (!enc.emit_token(tok.id_thinking)) return 0;
+                        if (!enc.emit_text(rc)) return 0;
+                        if (!enc.emit_token(tok.id_end_message)) return 0;
+                    }
                 }
             }
         }
@@ -1393,33 +1777,51 @@ fn render_chat_template_zero_alloc(
         const tc_raw_opt = if (is_assistant) extract_raw_field(msg_obj, "tool_calls") else null;
         const has_tool_calls: bool = (tc_raw_opt != null and tc_raw_opt.?.len > 2 and tc_raw_opt.?[0] == '[');
 
-        // Content (string or array of text parts)
+        // Content (string or array of text/image parts)
         if (extract_raw_field(msg_obj, "content")) |c_raw| {
             if (c_raw.len > 0 and c_raw[0] == '"') {
                 var cp: usize = 0;
-                if (tokenizer_mod.parse_json_string(c_raw, &cp, scratch)) |cs| {
-                    if (cs.len > 0 or !(is_assistant and (has_tool_calls or has_reasoning))) {
-                        out.append_slice(role_tok);
-                        if (resolved_name) |nm| out.append_slice(nm);
-                        out.append_slice("<|content_text|>");
-                        out.append_slice(cs);
-                        out.append_slice("<|end_message|>");
+                const cs = tokenizer_mod.parse_json_string(c_raw, &cp, scratch) orelse {
+                    if (c_raw.len > scratch.len) {
+                        enc.fail(413, "Message content exceeds server buffer limit");
+                    } else {
+                        enc.fail(400, "Malformed JSON string in message content");
                     }
+                    return 0;
+                };
+                if (cs.len > 0 or !(is_assistant and (has_tool_calls or has_reasoning))) {
+                    if (!enc.emit_token(role_tok_id)) return 0;
+                    if (resolved_name) |nm| {
+                        if (!enc.emit_text(nm)) return 0;
+                    }
+                    if (!enc.emit_token(tok.id_text)) return 0;
+                    if (!enc.emit_text(cs)) return 0;
+                    if (!enc.emit_token(tok.id_end_message)) return 0;
                 }
             } else if (c_raw.len > 0 and c_raw[0] == '[') {
                 var ap: usize = 1;
                 var part_iter: u32 = 0;
                 while (ap < c_raw.len and part_iter < 64) : (part_iter += 1) {
+                    if (enc.failed() or imgs.err != null) return 0;
                     tokenizer_mod.skip_ws(c_raw, &ap);
                     if (ap >= c_raw.len or c_raw[ap] == ']') break;
                     if (c_raw[ap] == '"') {
-                        if (tokenizer_mod.parse_json_string(c_raw, &ap, scratch)) |ps| {
-                            out.append_slice(role_tok);
-                            if (resolved_name) |nm| out.append_slice(nm);
-                            out.append_slice("<|content_text|>");
-                            out.append_slice(ps);
-                            out.append_slice("<|end_message|>");
+                        const ps_start = ap;
+                        const ps = tokenizer_mod.parse_json_string(c_raw, &ap, scratch) orelse {
+                            if (c_raw.len - ps_start > scratch.len) {
+                                enc.fail(413, "Message content part exceeds server buffer limit");
+                            } else {
+                                enc.fail(400, "Malformed JSON string in message content part");
+                            }
+                            return 0;
+                        };
+                        if (!enc.emit_token(role_tok_id)) return 0;
+                        if (resolved_name) |nm| {
+                            if (!enc.emit_text(nm)) return 0;
                         }
+                        if (!enc.emit_token(tok.id_text)) return 0;
+                        if (!enc.emit_text(ps)) return 0;
+                        if (!enc.emit_token(tok.id_end_message)) return 0;
                     } else if (c_raw[ap] == '{') {
                         const ps_start = ap;
                         tokenizer_mod.skip_json_value(c_raw, &ap);
@@ -1429,19 +1831,36 @@ fn render_chat_template_zero_alloc(
                         if (std.mem.eql(u8, ptype, "image_url") or std.mem.eql(u8, ptype, "input_image") or std.mem.eql(u8, ptype, "image")) {
                             if (!std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "tool")) {
                                 imgs.fail("Image content is only supported for user and tool messages");
+                                return 0;
                             } else if (imgs.add(part_obj)) {
-                                out.append_slice(role_tok);
-                                if (resolved_name) |nm| out.append_slice(nm);
-                                out.append_slice("<|content_image|>");
-                                imgs.ph_offsets[imgs.count - 1] = out.length;
-                                out.append_slice("<|unused_200054|><|end_message|>");
+                                const img_idx = imgs.count - 1;
+                                if (!enc.emit_token(role_tok_id)) return 0;
+                                if (resolved_name) |nm| {
+                                    if (!enc.emit_text(nm)) return 0;
+                                }
+                                if (!enc.emit_token(vision_mod.content_image_token)) return 0;
+                                imgs.refs[img_idx].start = enc.emit_image_placeholders(imgs.refs[img_idx].tokens) orelse return 0;
+                                if (!enc.emit_token(tok.id_end_message)) return 0;
                             }
-                        } else if (extract_string_field(part_obj, "text", scratch)) |ts| {
-                            out.append_slice(role_tok);
-                            if (resolved_name) |nm| out.append_slice(nm);
-                            out.append_slice("<|content_text|>");
-                            out.append_slice(ts);
-                            out.append_slice("<|end_message|>");
+                        } else if (extract_raw_field(part_obj, "text")) |t_raw| {
+                            if (t_raw.len > 0 and t_raw[0] == '"') {
+                                var tp2: usize = 0;
+                                const ts = tokenizer_mod.parse_json_string(t_raw, &tp2, scratch) orelse {
+                                    if (t_raw.len > scratch.len) {
+                                        enc.fail(413, "Message text part exceeds server buffer limit");
+                                    } else {
+                                        enc.fail(400, "Malformed JSON string in message text part");
+                                    }
+                                    return 0;
+                                };
+                                if (!enc.emit_token(role_tok_id)) return 0;
+                                if (resolved_name) |nm| {
+                                    if (!enc.emit_text(nm)) return 0;
+                                }
+                                if (!enc.emit_token(tok.id_text)) return 0;
+                                if (!enc.emit_text(ts)) return 0;
+                                if (!enc.emit_token(tok.id_end_message)) return 0;
+                            }
                         }
                     } else {
                         tokenizer_mod.skip_json_value(c_raw, &ap);
@@ -1458,6 +1877,7 @@ fn render_chat_template_zero_alloc(
             var tcp: usize = 1;
             var tc_iter: u32 = 0;
             while (tcp < tc_arr.len and tc_iter < 32) : (tc_iter += 1) {
+                if (enc.failed()) return 0;
                 tokenizer_mod.skip_ws(tc_arr, &tcp);
                 if (tcp >= tc_arr.len or tc_arr[tcp] == ']') break;
                 const tc_start = tcp;
@@ -1466,27 +1886,46 @@ fn render_chat_template_zero_alloc(
                 if (extract_raw_field(tc_obj, "function")) |fn_obj| {
                     var fname_buf: [256]u8 = undefined;
                     if (extract_string_field(fn_obj, "name", &fname_buf)) |fname| {
-                        out.append_slice("<|message_model|>");
-                        out.append_slice(fname);
-                        out.append_slice("<|content_invoke_tool_json|>{\"name\":");
-                        out.append_json_escaped(fname);
-                        out.append_slice(",\"args\":");
-                        if (extract_raw_field(fn_obj, "arguments")) |args_raw| {
-                            if (args_raw.len > 0 and args_raw[0] == '"') {
-                                var ap2: usize = 0;
-                                if (tokenizer_mod.parse_json_string(args_raw, &ap2, scratch)) |args_str| {
-                                    const trimmed = trim_ascii_ws(args_str);
-                                    out.append_slice(if (trimmed.len > 0) trimmed else "{}");
+                        if (!enc.emit_token(tok.id_message_model)) return 0;
+                        if (!enc.emit_text(fname)) return 0;
+                        if (tok.id_tool_json >= 0) {
+                            if (!enc.emit_token(tok.id_tool_json)) return 0;
+                        } else {
+                            if (!enc.emit_text("<|content_invoke_tool_json|>")) return 0;
+                        }
+
+                        var rw = tiger.ByteWriter.init(enc.render_buf);
+                        var ok: bool = rw.try_append_slice("{\"name\":") and
+                            rw.try_append_json_escaped(fname) and
+                            rw.try_append_slice(",\"args\":");
+                        if (ok) {
+                            if (extract_raw_field(fn_obj, "arguments")) |args_raw| {
+                                if (args_raw.len > 0 and args_raw[0] == '"') {
+                                    var ap2: usize = 0;
+                                    if (tokenizer_mod.parse_json_string(args_raw, &ap2, scratch)) |args_str| {
+                                        const trimmed = trim_ascii_ws(args_str);
+                                        ok = rw.try_append_slice(if (trimmed.len > 0) trimmed else "{}");
+                                    } else {
+                                        if (args_raw.len > scratch.len) {
+                                            enc.fail(413, "Tool call arguments exceed server buffer limit");
+                                            return 0;
+                                        }
+                                        ok = rw.try_append_slice("{}");
+                                    }
                                 } else {
-                                    out.append_slice("{}");
+                                    ok = rw.try_append_slice(args_raw);
                                 }
                             } else {
-                                out.append_slice(args_raw);
+                                ok = rw.try_append_slice("{}");
                             }
-                        } else {
-                            out.append_slice("{}");
                         }
-                        out.append_slice("}<|end_message|>");
+                        if (ok) ok = rw.try_append_byte('}');
+                        if (!ok) {
+                            enc.fail(413, "Tool call exceeds server render buffer limit");
+                            return 0;
+                        }
+                        if (!enc.emit_text(rw.slice())) return 0;
+                        if (!enc.emit_token(tok.id_end_message)) return 0;
                     }
                 }
                 tokenizer_mod.skip_ws(tc_arr, &tcp);
@@ -1495,10 +1934,10 @@ fn render_chat_template_zero_alloc(
         }
 
         if (is_assistant) {
-            out.append_slice("<|content_model_end_sampling|>");
+            if (!enc.emit_token(tok.id_eos)) return 0;
         }
         if (is_sys and !effort_emitted) {
-            system_prefix_bytes = out.length;
+            system_prefix_tokens = @intCast(enc.len);
         }
 
         tokenizer_mod.skip_ws(messages_json, &pos);
@@ -1506,22 +1945,26 @@ fn render_chat_template_zero_alloc(
     }
 
     if (!effort_emitted) {
-        tokenizer_mod.Tokenizer.emit_thinking_effort(out, effort);
-        system_prefix_bytes = out.length;
+        if (!enc.emit_thinking_effort(effort)) return 0;
+        system_prefix_tokens = @intCast(enc.len);
     }
-    return system_prefix_bytes;
+    if (!enable_thinking) {
+        if (!enc.emit_token(tok.id_message_model)) return 0;
+        if (!enc.emit_token(tok.id_text)) return 0;
+    }
+    if (system_prefix_tokens >= enc.len) system_prefix_tokens = 0;
+    return system_prefix_tokens;
 }
 
-/// The images of one request, gathered while the chat template renders: base64 data URLs decoded into
+/// The images of one request, gathered while the chat template encodes: base64 data URLs decoded into
 /// `bytes_buf`, probed and planned (token count) with the vision module.
-const ImageCollector = struct {
+pub const ImageCollector = struct {
     vision: ?*vision_mod.Vision,
     bytes_buf: []u8,
     refs: []vision_mod.ImageRef,
     used: usize = 0,
     count: usize = 0,
     err: ?[]const u8 = null,
-    ph_offsets: [vision_mod.images_per_request_max]usize = undefined, // where each image's placeholder was rendered
 
     fn fail(self: *ImageCollector, msg: []const u8) void {
         if (self.err == null) self.err = msg;
@@ -1604,58 +2047,6 @@ const ImageCollector = struct {
     }
 };
 
-/// With images in the request, the rendered prompt's placeholders must be the images' own: any other
-/// "<|unused_200054|>" (message text that spells it, e.g. this file read by a coding agent) loses its leading '<'
-/// so that it tokenizes as plain text. Text-only requests are left as they are.
-fn defuse_stray_placeholders(text: []u8, real: []const usize) void {
-    const ph = "<|unused_200054|>";
-    var from: usize = 0;
-    while (std.mem.indexOfPos(u8, text, from, ph)) |at| {
-        if (std.mem.indexOfScalar(usize, real, at) == null) text[at] = '{';
-        from = at + ph.len;
-    }
-}
-
-fn is_image_placeholder(tokens: []const i32, i: usize) bool {
-    return tokens[i] == vision_mod.placeholder_token and i > 0 and tokens[i - 1] == vision_mod.content_image_token;
-}
-
-fn count_image_placeholders(tokens: []const i32) usize {
-    var n: usize = 0;
-    for (0..tokens.len) |i| {
-        if (is_image_placeholder(tokens, i)) n += 1;
-    }
-    return n;
-}
-
-/// Each image's one placeholder token becomes `tokens` of them, in place; records where each image starts.
-/// Null when the placeholders do not match the images one to one, or the result does not fit.
-fn expand_image_placeholders(buf: []i32, len: usize, refs: []vision_mod.ImageRef) ?usize {
-    if (count_image_placeholders(buf[0..len]) != refs.len) return null;
-    var extra: usize = 0;
-    for (refs) |im| extra += im.tokens - 1;
-    const new_len = len + extra;
-    if (new_len > buf.len) return null;
-    var write: usize = new_len;
-    var read: usize = len;
-    var k: usize = refs.len;
-    while (read > 0) {
-        read -= 1;
-        if (k > 0 and is_image_placeholder(buf, read)) {
-            k -= 1;
-            const n: usize = refs[k].tokens;
-            write -= n;
-            @memset(buf[write .. write + n], vision_mod.placeholder_token);
-            refs[k].start = @intCast(write);
-        } else {
-            write -= 1;
-            buf[write] = buf[read];
-        }
-    }
-    tiger.assert(k == 0 and write == 0);
-    return new_len;
-}
-
 fn log_images(stats: *const engine_mod.GenerateStats, count: usize) void {
     if (count == 0) return;
     tiger.print_stdout("[http] images: {d} in the prompt, {d} encoded ({d:.0} ms incl. any cached)\n", .{ count, stats.images_encoded, stats.image_ms });
@@ -1712,7 +2103,10 @@ fn send_all(fd: i32, data: []const u8) bool {
     while (sent < data.len and iter < max_iter) : (iter += 1) {
         const n: isize = tiger.send(fd, data[sent..].ptr, data.len - sent, tiger.MSG_NOSIGNAL);
         if (n <= 0) {
-            if (n < 0 and tiger.get_errno() == tiger.EINTR) continue;
+            if (n < 0 and tiger.get_errno() == tiger.EINTR) {
+                if (g_stop_requested.load(.acquire)) return false;
+                continue;
+            }
             return false;
         }
         sent += @intCast(n);
@@ -1726,7 +2120,11 @@ fn send_json_response(fd: i32, status_code: u16, body: []const u8) void {
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
-        else => "OK",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        else => "Error",
     };
     var hdr_buf: [512]u8 = undefined;
     const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {d} {s}\r\n" ++
@@ -1741,12 +2139,16 @@ fn send_json_response(fd: i32, status_code: u16, body: []const u8) void {
 
 fn send_error_json(fd: i32, status_code: u16, message: []const u8, err_type: []const u8, buf: []u8) void {
     var bw = tiger.ByteWriter.init(buf);
-    bw.append_slice("{\"error\":{\"message\":");
-    bw.append_json_escaped(message);
-    bw.append_slice(",\"type\":");
-    bw.append_json_escaped(err_type);
-    bw.append_slice("}}");
-    send_json_response(fd, status_code, bw.slice());
+    const ok = bw.try_append_slice("{\"error\":{\"message\":") and
+        bw.try_append_json_escaped(message) and
+        bw.try_append_slice(",\"type\":") and
+        bw.try_append_json_escaped(err_type) and
+        bw.try_append_slice("}}");
+    if (ok) {
+        send_json_response(fd, status_code, bw.slice());
+    } else {
+        send_json_response(fd, status_code, "{\"error\":{\"message\":\"Internal server error\",\"type\":\"server_error\"}}");
+    }
 }
 
 fn send_sse_headers(fd: i32) bool {
@@ -1804,7 +2206,13 @@ fn eql_ignore_case(a: []const u8, b: []const u8) bool {
     return true;
 }
 
-fn parse_json_i64_opt(data: []const u8, pos: *usize) ?i64 {
+fn clamp_i64_to_i32(v: i64, lo: i32, hi: i32) i32 {
+    if (v < @as(i64, lo)) return lo;
+    if (v > @as(i64, hi)) return hi;
+    return @intCast(v);
+}
+
+pub fn parse_json_i64_opt(data: []const u8, pos: *usize) ?i64 {
     tokenizer_mod.skip_ws(data, pos);
     if (pos.* + 4 <= data.len and std.mem.eql(u8, data[pos.* .. pos.* + 4], "null")) {
         pos.* += 4;
@@ -1816,11 +2224,13 @@ fn parse_json_i64_opt(data: []const u8, pos: *usize) ?i64 {
     if (raw.len == 0) return null;
     return std.fmt.parseInt(i64, raw, 10) catch blk: {
         const f = std.fmt.parseFloat(f64, raw) catch break :blk null;
+        if (!std.math.isFinite(f)) break :blk null;
+        if (f < -9.0e18 or f > 9.0e18) break :blk null;
         break :blk @intFromFloat(f);
     };
 }
 
-fn parse_json_f64_opt(data: []const u8, pos: *usize) ?f64 {
+pub fn parse_json_f64_opt(data: []const u8, pos: *usize) ?f64 {
     tokenizer_mod.skip_ws(data, pos);
     if (pos.* + 4 <= data.len and std.mem.eql(u8, data[pos.* .. pos.* + 4], "null")) {
         pos.* += 4;
@@ -1830,7 +2240,9 @@ fn parse_json_f64_opt(data: []const u8, pos: *usize) ?f64 {
     tokenizer_mod.skip_json_value(data, pos);
     const raw = trim_ascii_ws(data[start..pos.*]);
     if (raw.len == 0) return null;
-    return std.fmt.parseFloat(f64, raw) catch null;
+    const f = std.fmt.parseFloat(f64, raw) catch return null;
+    if (!std.math.isFinite(f)) return null;
+    return f;
 }
 
 fn parse_json_bool(data: []const u8, pos: *usize) bool {
@@ -1847,7 +2259,7 @@ fn parse_json_bool(data: []const u8, pos: *usize) bool {
     return false;
 }
 
-fn parse_stop_field(data: []const u8, pos: *usize, stops: *StopList) void {
+pub fn parse_stop_field(data: []const u8, pos: *usize, stops: *StopList) void {
     tokenizer_mod.skip_ws(data, pos);
     var tmp: [stop_sequence_max_bytes]u8 = undefined;
     if (pos.* < data.len and data[pos.*] == '"') {
@@ -1857,7 +2269,8 @@ fn parse_stop_field(data: []const u8, pos: *usize, stops: *StopList) void {
         var iter: u32 = 0;
         while (pos.* < data.len and iter < 16) : (iter += 1) {
             tokenizer_mod.skip_ws(data, pos);
-            if (pos.* < data.len and data[pos.*] == ']') {
+            if (pos.* >= data.len) break;
+            if (data[pos.*] == ']') {
                 pos.* += 1;
                 break;
             }

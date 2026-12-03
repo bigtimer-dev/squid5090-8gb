@@ -167,19 +167,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var scratch = tokenizer_mod.TokenizerScratch.init();
         defer scratch.deinit();
 
-        const render_buf = tiger.alloc_host_zeroed(u8, 4 * 1024 * 1024);
-        defer tiger.free_host_slice(u8, render_buf);
         const ids_buf = tiger.alloc_host_zeroed(i32, cli_tokens_max);
         defer tiger.free_host_slice(i32, ids_buf);
 
-        var input_slice: []const u8 = prompt_text;
-        if (!raw_prompt) {
-            var rw = tiger.ByteWriter.init(render_buf);
-            tokenizer_mod.Tokenizer.render_single_user_prompt(&rw, prompt_text, effort);
-            input_slice = rw.slice();
-        }
         const t0 = tiger.clock_monotonic_ns();
-        const count = tok.encode_into(input_slice, true, &scratch, ids_buf);
+        const count = (if (raw_prompt)
+            tok.encode_into(prompt_text, true, &scratch, ids_buf)
+        else
+            tok.encode_single_user_prompt(prompt_text, effort, &scratch, ids_buf)) catch |err| {
+            tiger.print_stderr("[tokenize] Encoding failed: {s}\n", .{@errorName(err)});
+            return 1;
+        };
         const enc_us: f64 = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / 1000.0;
         tiger.print_stdout("[tokenize] count={d} encode_us={d:.1}\n", .{ count, enc_us });
         print_token_csv("IDS:", ids_buf[0..count]);
@@ -229,16 +227,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (prompt_text.len > 0 and !has_tokens_arg) {
         var scratch = tokenizer_mod.TokenizerScratch.init();
         defer scratch.deinit();
-        const render_buf = tiger.alloc_host_zeroed(u8, 4 * 1024 * 1024);
-        defer tiger.free_host_slice(u8, render_buf);
 
-        var input_slice: []const u8 = prompt_text;
-        if (!raw_prompt) {
-            var rw = tiger.ByteWriter.init(render_buf);
-            tokenizer_mod.Tokenizer.render_single_user_prompt(&rw, prompt_text, effort);
-            input_slice = rw.slice();
-        }
-        prompt_len = tokenizer.encode_into(input_slice, true, &scratch, prompt_ids_buf);
+        prompt_len = (if (raw_prompt)
+            tokenizer.encode_into(prompt_text, true, &scratch, prompt_ids_buf)
+        else
+            tokenizer.encode_single_user_prompt(prompt_text, effort, &scratch, prompt_ids_buf)) catch |err| {
+            tiger.print_stderr("Failed to encode --prompt: {s}\n", .{@errorName(err)});
+            return 1;
+        };
     } else {
         if (tokens_file.len > 0) {
             const file_buf = tiger.alloc_host_zeroed(u8, 8 * 1024 * 1024);

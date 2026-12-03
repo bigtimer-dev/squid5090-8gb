@@ -92,6 +92,17 @@ pub const Timespec = extern struct {
     tv_nsec: i64,
 };
 
+pub const Timeval = extern struct {
+    tv_sec: i64,
+    tv_usec: i64,
+};
+
+pub const PollFd = extern struct {
+    fd: i32,
+    events: i16,
+    revents: i16,
+};
+
 pub const SockaddrIn = extern struct {
     sin_family: u16,
     sin_port: u16,
@@ -103,6 +114,12 @@ comptime {
     if (@sizeOf(SockaddrIn) != 16) {
         @compileError("SockaddrIn must be exactly 16 bytes");
     }
+    if (@sizeOf(Timeval) != 16) {
+        @compileError("Timeval must be exactly 16 bytes");
+    }
+    if (@sizeOf(PollFd) != 8) {
+        @compileError("PollFd must be exactly 8 bytes");
+    }
 }
 
 pub const O_RDONLY: i32 = 0;
@@ -110,6 +127,8 @@ pub const O_WRONLY: i32 = 1;
 pub const O_RDWR: i32 = 2;
 pub const O_CREAT: i32 = 0o100;
 pub const O_TRUNC: i32 = 0o1000;
+pub const O_NONBLOCK: i32 = 0o4000;
+pub const O_CLOEXEC: i32 = 0o2000000;
 pub const SEEK_SET: i32 = 0;
 pub const SEEK_END: i32 = 2;
 pub const PROT_READ: i32 = 1;
@@ -121,13 +140,20 @@ pub const CLOCK_MONOTONIC: i32 = 1;
 
 pub const AF_INET: i32 = 2;
 pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_NONBLOCK: i32 = 0o4000;
+pub const SOCK_CLOEXEC: i32 = 0o2000000;
 pub const SOL_SOCKET: i32 = 1;
 pub const SO_REUSEADDR: i32 = 2;
+pub const SO_RCVTIMEO: i32 = 20;
+pub const SO_SNDTIMEO: i32 = 21;
 pub const IPPROTO_TCP: i32 = 6;
 pub const TCP_NODELAY: i32 = 1;
 pub const MSG_NOSIGNAL: i32 = 0x4000;
+pub const POLLIN: i16 = 1;
 pub const ENOENT: i32 = 2;
 pub const EINTR: i32 = 4;
+pub const EAGAIN: i32 = 11;
+pub const EWOULDBLOCK: i32 = 11;
 pub const EEXIST: i32 = 17;
 
 pub const SIGINT: i32 = 2;
@@ -162,6 +188,8 @@ pub extern "c" fn accept(fd: i32, addr: ?*SockaddrIn, addrlen: ?*u32) i32;
 pub extern "c" fn recv(fd: i32, buffer: [*]u8, length: usize, flags: i32) isize;
 pub extern "c" fn send(fd: i32, buffer: [*]const u8, length: usize, flags: i32) isize;
 pub extern "c" fn inet_pton(af: i32, src: [*:0]const u8, dst: *u32) i32;
+pub extern "c" fn pipe2(fds: *[2]i32, flags: i32) i32;
+pub extern "c" fn poll(fds: [*]PollFd, nfds: usize, timeout_ms: i32) i32;
 pub extern "c" fn signal(signum: i32, handler: SignalHandler) SignalHandler;
 pub extern "c" fn __errno_location() *i32;
 
@@ -271,30 +299,47 @@ pub const ByteWriter = struct {
         assert(self.length <= self.buffer.len);
     }
 
-    pub fn append_json_escaped(self: *ByteWriter, text: []const u8) void {
+    pub fn try_append_fmt(self: *ByteWriter, comptime fmt: []const u8, args: anytype) bool {
         assert(self.length <= self.buffer.len);
-        self.append_byte('"');
+        const written = std.fmt.bufPrint(self.buffer[self.length..], fmt, args) catch return false;
+        self.length += written.len;
+        assert(self.length <= self.buffer.len);
+        return true;
+    }
+
+    pub fn append_json_escaped(self: *ByteWriter, text: []const u8) void {
+        assert(self.try_append_json_escaped(text));
+    }
+
+    pub fn try_append_json_escaped(self: *ByteWriter, text: []const u8) bool {
+        assert(self.length <= self.buffer.len);
+        const saved_len = self.length;
+        if (!self.try_append_byte('"')) return false;
         const hex_digits = "0123456789abcdef";
         for (text) |byte| {
-            switch (byte) {
-                '"' => self.append_slice("\\\""),
-                '\\' => self.append_slice("\\\\"),
-                '\n' => self.append_slice("\\n"),
-                '\r' => self.append_slice("\\r"),
-                '\t' => self.append_slice("\\t"),
-                0x08 => self.append_slice("\\b"),
-                0x0c => self.append_slice("\\f"),
-                else => {
-                    if (byte < 0x20) {
-                        var esc: [6]u8 = .{ '\\', 'u', '0', '0', hex_digits[(byte >> 4) & 0x0f], hex_digits[byte & 0x0f] };
-                        self.append_slice(&esc);
-                    } else {
-                        self.append_byte(byte);
-                    }
-                },
+            const ok: bool = switch (byte) {
+                '"' => self.try_append_slice("\\\""),
+                '\\' => self.try_append_slice("\\\\"),
+                '\n' => self.try_append_slice("\\n"),
+                '\r' => self.try_append_slice("\\r"),
+                '\t' => self.try_append_slice("\\t"),
+                0x08 => self.try_append_slice("\\b"),
+                0x0c => self.try_append_slice("\\f"),
+                else => if (byte < 0x20) blk: {
+                    const esc: [6]u8 = .{ '\\', 'u', '0', '0', hex_digits[(byte >> 4) & 0x0f], hex_digits[byte & 0x0f] };
+                    break :blk self.try_append_slice(&esc);
+                } else self.try_append_byte(byte),
+            };
+            if (!ok) {
+                self.length = saved_len;
+                return false;
             }
         }
-        self.append_byte('"');
+        if (!self.try_append_byte('"')) {
+            self.length = saved_len;
+            return false;
+        }
+        return true;
     }
 
     pub fn append_c_string_terminated(self: *ByteWriter, text: []const u8) [*:0]const u8 {
