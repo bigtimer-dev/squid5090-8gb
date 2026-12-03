@@ -45,7 +45,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var top_p: f32 = 0.95;
     var top_k: i32 = 0;
     var seed: u64 = 0;
-    var max_tokens: u32 = 128;
+    var max_tokens: u32 = if (std.mem.eql(u8, command, "serve")) 65536 else 128;
     var runs: u32 = 6;
     var ctx: u32 = if (std.mem.eql(u8, command, "serve")) 65536 else 8192;
     var use_graphs: bool = true;
@@ -125,7 +125,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             seed = std.fmt.parseInt(u64, std.mem.span(argv[arg_i]), 10) catch 0;
         } else if (std.mem.eql(u8, arg, "--max-tokens") and arg_i + 1 < argv.len) {
             arg_i += 1;
-            max_tokens = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch 128;
+            const default_mt: u32 = if (std.mem.eql(u8, command, "serve")) 65536 else 128;
+            max_tokens = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch default_mt;
         } else if (std.mem.eql(u8, arg, "--runs") and arg_i + 1 < argv.len) {
             arg_i += 1;
             runs = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch 6;
@@ -296,6 +297,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .default_top_p = top_p,
             .default_top_k = top_k,
             .context_tokens_max = ctx,
+            .default_max_tokens = if (max_tokens > 0) max_tokens else 65536,
             .raw_thinking = raw_thinking,
             .keep_history_thinking = keep_history_thinking,
             .cache_dir = cache_dir,
