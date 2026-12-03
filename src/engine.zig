@@ -2348,9 +2348,13 @@ pub const Engine = struct {
         if (self.basin_stream) |s| tiger.assert_cuda(cuda.squid_cuda_stream_sync(s));
         if (self.dcache_copy_stream) |s| tiger.assert_cuda(cuda.squid_cuda_stream_sync(s));
 
-        // 2. Stop CPU MoE threads BEFORE freeing dcache_demote_host or any host weight buffers they hold pointers to.
+        // 2. Stop CPU MoE threads and free vision host resources BEFORE freeing host/device buffers.
         self.deinit_route_trace();
         self.deinit_cpu_moe();
+        if (self.vision) |v| {
+            v.deinit();
+            self.vision = null;
+        }
 
         if (self.dbank_uploads > 0) {
             tiger.print_stdout("[dbank] {d} uploads of layer {d}'s experts, avg {d:.1} ms\n", .{ self.dbank_uploads, self.dbank_layer, @as(f64, @floatFromInt(self.dbank_upload_ns)) / @as(f64, @floatFromInt(self.dbank_uploads)) / 1e6 });
@@ -3079,9 +3083,7 @@ pub const Engine = struct {
         self.copy_global_kv_buffer(res.buf[local_bytes..], token_count, true);
 
         const sid: u64 = self.prefix_cache.store.commit_save(
-            res.slot_idx,
-            res.buf,
-            res.keep_in_ram,
+            res,
             tokens,
             snap_imgs,
             use_mtp,

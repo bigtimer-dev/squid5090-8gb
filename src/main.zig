@@ -275,11 +275,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .top_k = top_k,
         .seed = if (seed != 0) seed else tiger.clock_monotonic_ns(),
     };
+    var vision: vision_mod.Vision = .{};
     defer engine.deinit();
 
     if (std.mem.eql(u8, command, "serve")) {
         // Images in chat requests (SQUID_VISION=0 turns them off): the encoder borrows the prefill buffers.
-        var vision: vision_mod.Vision = .{};
         const vision_env = tiger.getenv("SQUID_VISION");
         if (vision_env == null or !std.mem.eql(u8, std.mem.span(vision_env.?), "0")) {
             vision.init(model_directory, engine.prefill_region_bytes());
@@ -448,14 +448,24 @@ fn vision_test(model_directory: []const u8, image_path: []const u8, runs: u32) u
     if (tiger.getenv("SQUID_VISION_SCRATCH_MB")) |v| scratch_mb = std.fmt.parseInt(u64, std.mem.span(v), 10) catch scratch_mb;
     const scratch_bytes: u64 = scratch_mb << 20;
     var scratch: ?*anyopaque = null;
-    if (cuda.squid_cuda_malloc(&scratch, scratch_bytes) != 0) {
+    if (cuda.squid_cuda_malloc(&scratch, scratch_bytes) != 0 or scratch == null) {
         tiger.print_stderr("cannot allocate {d} MiB of VRAM\n", .{scratch_mb});
         return 1;
     }
+    defer _ = cuda.squid_cuda_free(scratch.?);
     var stream: ?*anyopaque = null;
     tiger.assert_cuda(cuda.squid_cuda_stream_create(&stream));
+    defer if (stream) |s| {
+        _ = cuda.squid_cuda_stream_sync(s);
+        _ = cuda.squid_cuda_stream_destroy(s);
+    };
     var vis: vision_mod.Vision = .{};
     vis.init(model_directory, scratch_bytes);
+    defer vis.deinit();
+    if (vis.max_tokens == 0) {
+        tiger.print_stderr("scratch ({d} MiB) too small for vision encoder\n", .{scratch_mb});
+        return 1;
+    }
     const pl = vision_mod.plan(pr.ok.w, pr.ok.h, vis.max_tokens);
     var img: vision_mod.ImageRef = .{
         .hash = std.hash.Wyhash.hash(0, bytes),

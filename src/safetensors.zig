@@ -19,9 +19,25 @@ comptime {
     }
 }
 
+pub const DType = enum(u8) {
+    unknown = 0,
+    bf16,
+    f16,
+    f32,
+    f64,
+    u8,
+    i8,
+    i16,
+    i32,
+    i64,
+    f8_e4m3,
+    f8_e5m2,
+};
+
 pub const TensorInfo = struct {
     name_offset: u32 = 0,
     name_length: u16 = 0,
+    dtype: DType = .unknown,
     data_offset: u64 = 0,
     byte_length: u64 = 0,
 };
@@ -272,6 +288,7 @@ pub const SafetensorsFile = struct {
                 var start_off: u64 = 0;
                 var end_off: u64 = 0;
                 var saw_offsets: bool = false;
+                var dtype: DType = .unknown;
 
                 var field_iter: u32 = 0;
                 while (pos < header.len and field_iter < 32) : (field_iter += 1) {
@@ -299,6 +316,9 @@ pub const SafetensorsFile = struct {
                         tiger.assert(pos < header.len and header[pos] == ']');
                         pos += 1;
                         saw_offsets = true;
+                    } else if (std.mem.eql(u8, fk_name, "dtype")) {
+                        const dt_span = parse_raw_json_string(header, &pos);
+                        dtype = parse_dtype(header[dt_span.start .. dt_span.start + dt_span.length]);
                     } else {
                         skip_json_value(header, &pos);
                     }
@@ -313,6 +333,7 @@ pub const SafetensorsFile = struct {
                 self.insert_tensor(header, .{
                     .name_offset = @intCast(key_span.start),
                     .name_length = @intCast(key_span.length),
+                    .dtype = dtype,
                     .data_offset = start_off,
                     .byte_length = end_off - start_off,
                 });
@@ -328,6 +349,21 @@ const Span = struct {
     start: usize,
     length: usize,
 };
+
+fn parse_dtype(raw: []const u8) DType {
+    if (std.mem.eql(u8, raw, "BF16")) return .bf16;
+    if (std.mem.eql(u8, raw, "F16")) return .f16;
+    if (std.mem.eql(u8, raw, "F32")) return .f32;
+    if (std.mem.eql(u8, raw, "F64")) return .f64;
+    if (std.mem.eql(u8, raw, "U8")) return .u8;
+    if (std.mem.eql(u8, raw, "I8")) return .i8;
+    if (std.mem.eql(u8, raw, "I16")) return .i16;
+    if (std.mem.eql(u8, raw, "I32")) return .i32;
+    if (std.mem.eql(u8, raw, "I64")) return .i64;
+    if (std.mem.eql(u8, raw, "F8_E4M3")) return .f8_e4m3;
+    if (std.mem.eql(u8, raw, "F8_E5M2")) return .f8_e5m2;
+    return .unknown;
+}
 
 inline fn skip_ws(data: []const u8, pos: *usize) void {
     while (pos.* < data.len) {

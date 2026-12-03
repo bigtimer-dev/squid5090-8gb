@@ -12,6 +12,7 @@ pub const format_version: u32 = 1;
 
 const flag_use_mtp: u32 = 1 << 0;
 const flag_system_prefix: u32 = 1 << 1;
+const flag_known_mask: u32 = flag_use_mtp | flag_system_prefix;
 
 pub const StoredImage = extern struct {
     start: u32 = 0,
@@ -30,7 +31,8 @@ pub const FileHeader = extern struct {
     global_kv_bytes: u64 = 0,
     tokens_hash: u64 = 0,
     last_used_epoch: i64 = 0,
-    reserved: [64]u8 = @splat(0),
+    payload_hash: u64 = 0,
+    reserved: [56]u8 = @splat(0),
 };
 
 comptime {
@@ -42,6 +44,34 @@ comptime {
     }
 }
 
+pub const FileLayout = struct {
+    payload_offset: u64,
+    total_bytes: u64,
+};
+
+pub fn compute_file_layout(
+    token_count: u32,
+    image_count: u32,
+    local_state_bytes: u64,
+    global_kv_bytes: u64,
+) ?FileLayout {
+    const tok_bytes = std.math.mul(u64, @as(u64, token_count), @sizeOf(i32)) catch return null;
+    const img_bytes = std.math.mul(u64, @as(u64, image_count), @sizeOf(StoredImage)) catch return null;
+    const h_plus_tok = std.math.add(u64, @sizeOf(FileHeader), tok_bytes) catch return null;
+    const payload_offset = std.math.add(u64, h_plus_tok, img_bytes) catch return null;
+    const payload_bytes = std.math.add(u64, local_state_bytes, global_kv_bytes) catch return null;
+    const total_bytes = std.math.add(u64, payload_offset, payload_bytes) catch return null;
+    return .{
+        .payload_offset = payload_offset,
+        .total_bytes = total_bytes,
+    };
+}
+
+pub fn compute_payload_hash(payload: []const u8) u64 {
+    const h: u64 = std.hash.Wyhash.hash(0x5351_4b56_5041_594c, payload);
+    return if (h == 0) 1 else h;
+}
+
 pub const Slot = struct {
     used: bool = false,
     slot_id: u64 = 0,
@@ -49,6 +79,7 @@ pub const Slot = struct {
     use_mtp: bool = false,
     is_system_prefix: bool = false,
     tokens_hash: u64 = 0,
+    payload_hash: u64 = 0,
     last_used_seq: u64 = 0,
     last_used_epoch: i64 = 0,
     tokens: []i32 = &.{},
@@ -72,11 +103,32 @@ pub const LoadedPayload = struct {
     global_kv_bytes: usize,
 };
 
+pub const SaveReservation = struct {
+    slot_idx: usize,
+    buf: []u8,
+    tok_copy: []i32,
+    keep_in_ram: bool,
+};
+
+const WriteMeta = struct {
+    token_count: u32,
+    image_count: u32,
+    use_mtp: bool,
+    is_system_prefix: bool,
+    local_state_bytes: usize,
+    global_kv_bytes: usize,
+    tokens_hash: u64,
+    payload_hash: u64,
+    last_used_epoch: i64,
+};
+
 pub const PrefixStore = struct {
     enabled: bool = false,
     disk_enabled: bool = false,
     dir_path: [512]u8 = @splat(0),
     dir_len: usize = 0,
+    dir_fd: i32 = -1,
+    lock_fd: i32 = -1,
     fingerprint: u64 = 0,
     local_state_bytes: usize = 0,
     context_tokens_max: u32 = 0,
@@ -92,6 +144,9 @@ pub const PrefixStore = struct {
     ram_hits: u64 = 0,
     disk_hits: u64 = 0,
     saves: u64 = 0,
+
+    // Test-only fault injection: 0 = normal, 1 = fail payload alloc, 2 = fail token alloc.
+    test_oom_mode: u8 = 0,
 
     pub fn init(
         self: *PrefixStore,
@@ -118,11 +173,11 @@ pub const PrefixStore = struct {
 
         if (tiger.getenv("SQUID_PREFIX_CACHE_RAM_MB")) |v| {
             const mb = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 4096;
-            self.ram_budget_bytes = mb * 1024 * 1024;
+            self.ram_budget_bytes = mb *| (1024 * 1024);
         }
         if (tiger.getenv("SQUID_PREFIX_CACHE_DISK_MB")) |v| {
             const mb = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 16384;
-            self.disk_budget_bytes = mb * 1024 * 1024;
+            self.disk_budget_bytes = mb *| (1024 * 1024);
         }
         if (tiger.getenv("SQUID_PREFIX_CACHE_MIN_TOKENS")) |v| {
             const mt = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 256;
@@ -158,7 +213,34 @@ pub const PrefixStore = struct {
             if (full.len > 0 and ensure_dir_recursive(full)) {
                 self.dir_len = full.len;
                 self.dir_path[self.dir_len] = 0;
-                self.disk_enabled = true;
+                const dir_z: [*:0]const u8 = @ptrCast(self.dir_path[0 .. self.dir_len + 1].ptr);
+                const dfd: i32 = tiger.open(dir_z, tiger.O_RDONLY | tiger.O_DIRECTORY | tiger.O_CLOEXEC);
+                if (dfd < 0) {
+                    tiger.print_stderr("[cache] PrefixStore warning: could not open dir '{s}'; running RAM-only\n", .{full});
+                    self.dir_len = 0;
+                } else {
+                    var lock_buf: [600]u8 = undefined;
+                    const lock_path = self.format_lock_path(&lock_buf);
+                    const lfd: i32 = tiger.open(
+                        lock_path,
+                        tiger.O_RDWR | tiger.O_CREAT | tiger.O_CLOEXEC,
+                        @as(u32, 0o600),
+                    );
+                    if (lfd < 0) {
+                        _ = tiger.close(dfd);
+                        tiger.print_stderr("[cache] PrefixStore warning: could not open lockfile in '{s}'; running RAM-only\n", .{full});
+                        self.dir_len = 0;
+                    } else if (!acquire_flock_nonblocking(lfd)) {
+                        _ = tiger.close(lfd);
+                        _ = tiger.close(dfd);
+                        tiger.print_stderr("[cache] PrefixStore warning: '{s}' is locked by another instance; running RAM-only\n", .{full});
+                        self.dir_len = 0;
+                    } else {
+                        self.dir_fd = dfd;
+                        self.lock_fd = lfd;
+                        self.disk_enabled = true;
+                    }
+                }
             } else if (full.len > 0) {
                 tiger.print_stderr("[cache] PrefixStore warning: could not create '{s}'; running RAM-only\n", .{full});
             }
@@ -195,11 +277,20 @@ pub const PrefixStore = struct {
     }
 
     pub fn deinit(self: *PrefixStore) void {
-        if (!self.enabled) return;
-        for (&self.slots) |*slot| {
-            if (slot.tokens.len > 0) tiger.free_host_slice(i32, slot.tokens);
-            if (slot.ram_payload.len > 0) tiger.free_host_slice(u8, slot.ram_payload);
-            slot.* = .{};
+        if (self.enabled) {
+            for (&self.slots) |*slot| {
+                if (slot.tokens.len > 0) tiger.free_host_slice(i32, slot.tokens);
+                if (slot.ram_payload.len > 0) tiger.free_host_slice(u8, slot.ram_payload);
+                slot.* = .{};
+            }
+        }
+        if (self.lock_fd >= 0) {
+            _ = tiger.close(self.lock_fd);
+            self.lock_fd = -1;
+        }
+        if (self.dir_fd >= 0) {
+            _ = tiger.close(self.dir_fd);
+            self.dir_fd = -1;
         }
         self.* = .{};
     }
@@ -208,9 +299,15 @@ pub const PrefixStore = struct {
         return self.dir_path[0..self.dir_len];
     }
 
+    fn format_lock_path(self: *const PrefixStore, buf: []u8) [*:0]const u8 {
+        const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/prefix_store.lock", .{self.dir_slice()}) catch unreachable;
+        buf[s.len] = 0;
+        return @ptrCast(buf[0 .. s.len + 1].ptr);
+    }
+
     fn format_slot_path(self: *const PrefixStore, buf: []u8, idx: usize, tmp: bool) [*:0]const u8 {
         const s = if (tmp)
-            std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/slot_{d:0>2}.sqkv.tmp", .{ self.dir_slice(), idx }) catch unreachable
+            std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/slot_{d:0>2}.sqkv.{d}.tmp", .{ self.dir_slice(), idx, tiger.getpid() }) catch unreachable
         else
             std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/slot_{d:0>2}.sqkv", .{ self.dir_slice(), idx }) catch unreachable;
         buf[s.len] = 0;
@@ -345,15 +442,16 @@ pub const PrefixStore = struct {
 
         if (!slot.on_disk or !self.disk_enabled) return null;
 
-        const payload_bytes: usize = slot.local_state_bytes + slot.global_kv_bytes;
-        const keep_in_ram: bool = (payload_bytes <= self.ram_budget_bytes);
+        const payload_bytes: usize = std.math.add(usize, slot.local_state_bytes, slot.global_kv_bytes) catch return null;
+        var keep_in_ram: bool = (payload_bytes <= self.ram_budget_bytes);
         if (keep_in_ram) {
-            self.evict_ram_for(payload_bytes, slot_idx);
+            self.evict_ram_to_fit(self.ram_budget_bytes - payload_bytes, slot_idx, null);
+            keep_in_ram = (self.ram_used_bytes <= self.ram_budget_bytes - payload_bytes);
         }
 
-        const buf = alloc_raw_bytes(payload_bytes) orelse return null;
+        const buf = self.alloc_payload_bytes(payload_bytes) orelse return null;
         if (!self.read_slot_payload_from_disk(slot_idx, buf)) {
-            tiger.free_host_slice(u8, buf);
+            if (buf.len > 0) tiger.free_host_slice(u8, buf);
             self.drop_slot(slot_idx, true);
             return null;
         }
@@ -381,8 +479,14 @@ pub const PrefixStore = struct {
         }
     }
 
-    /// Reserve a slot and payload buffer to fill with `[local_state | global_kv]`.
-    /// Returns null if identical prefix already exists or allocation failed.
+    pub fn abort_save(_: *PrefixStore, res: SaveReservation) void {
+        if (res.buf.len > 0) tiger.free_host_slice(u8, res.buf);
+        if (res.tok_copy.len > 0) tiger.free_host_slice(i32, res.tok_copy);
+    }
+
+    /// Reserve a slot and payload + token buffers to fill with `[local_state | global_kv]`.
+    /// Does not drop or evict any existing victim slot before all allocations succeed.
+    /// Returns null if identical prefix already exists, budgets are blocked by pinned slots, or allocation fails.
     pub fn begin_save(
         self: *PrefixStore,
         tokens: []const i32,
@@ -392,18 +496,33 @@ pub const PrefixStore = struct {
         supersede_id: u64,
         pinned_idx: ?usize,
         global_kv_bytes: usize,
-    ) ?struct { slot_idx: usize, buf: []u8, keep_in_ram: bool } {
+    ) ?SaveReservation {
         if (!self.enabled or tokens.len < self.min_tokens or tokens.len > self.context_tokens_max) return null;
+        if (images.len > vision_mod.images_per_request_max) return null;
         if (self.has_exact(tokens, images, use_mtp, is_system_prefix) != null) return null;
 
-        const payload_bytes: usize = self.local_state_bytes + global_kv_bytes;
-        const total_file_bytes: u64 = @sizeOf(FileHeader) + @as(u64, tokens.len) * @sizeOf(i32) + @as(u64, images.len) * @sizeOf(StoredImage) + payload_bytes;
+        const payload_bytes: usize = std.math.add(usize, self.local_state_bytes, global_kv_bytes) catch return null;
+        const layout = compute_file_layout(
+            @intCast(tokens.len),
+            @intCast(images.len),
+            self.local_state_bytes,
+            global_kv_bytes,
+        ) orelse return null;
 
-        const can_ram: bool = (payload_bytes <= self.ram_budget_bytes);
-        const can_disk: bool = (self.disk_enabled and total_file_bytes <= self.disk_budget_bytes);
+        var pinned_ram: u64 = 0;
+        var pinned_disk: u64 = 0;
+        if (pinned_idx) |pidx| {
+            if (pidx < max_slots and self.slots[pidx].used) {
+                pinned_ram = self.slots[pidx].ram_payload.len;
+                if (self.slots[pidx].on_disk) pinned_disk = self.slots[pidx].disk_bytes;
+            }
+        }
+
+        const can_ram: bool = (payload_bytes <= self.ram_budget_bytes) and (pinned_ram <= self.ram_budget_bytes - payload_bytes);
+        const can_disk: bool = self.disk_enabled and (layout.total_bytes <= self.disk_budget_bytes) and (pinned_disk <= self.disk_budget_bytes - layout.total_bytes);
         if (!can_ram and !can_disk) return null;
 
-        // Pick target slot:
+        // Pick target slot (do not mutate it until commit_save):
         // 1. Supersede active session's previous non-system slot if provided
         // 2. First unused slot
         // 3. LRU victim (preferring non-system slots over system prefixes, never pinned_idx)
@@ -429,22 +548,23 @@ pub const PrefixStore = struct {
         }
         const idx = target_idx orelse return null;
 
-        // Free any existing data in target slot before allocating new payload
-        if (self.slots[idx].used) {
-            self.drop_slot(idx, true);
-        }
-        if (can_ram) {
-            self.evict_ram_for(payload_bytes, pinned_idx);
-        }
-        const buf = alloc_raw_bytes(payload_bytes) orelse return null;
-        return .{ .slot_idx = idx, .buf = buf, .keep_in_ram = can_ram };
+        // Allocate BOTH payload and token buffers before dropping or evicting any victim slot.
+        const buf = self.alloc_payload_bytes(payload_bytes) orelse return null;
+        const tok_copy = self.alloc_token_slice(tokens.len) orelse {
+            if (buf.len > 0) tiger.free_host_slice(u8, buf);
+            return null;
+        };
+        return .{
+            .slot_idx = idx,
+            .buf = buf,
+            .tok_copy = tok_copy,
+            .keep_in_ram = can_ram,
+        };
     }
 
     pub fn commit_save(
         self: *PrefixStore,
-        slot_idx: usize,
-        buf: []u8,
-        keep_in_ram: bool,
+        res: SaveReservation,
         tokens: []const i32,
         images: []const vision_mod.SessionImage,
         use_mtp: bool,
@@ -452,15 +572,83 @@ pub const PrefixStore = struct {
         global_kv_bytes: usize,
         pinned_idx: ?usize,
     ) u64 {
-        tiger.assert(self.enabled and slot_idx < max_slots);
-        const tok_copy = alloc_raw_tokens(tokens.len) orelse {
-            tiger.free_host_slice(u8, buf);
+        tiger.assert(self.enabled and res.slot_idx < max_slots);
+        tiger.assert(res.tok_copy.len == tokens.len);
+        tiger.assert(images.len <= vision_mod.images_per_request_max);
+
+        const slot_idx = res.slot_idx;
+        const old_slot = &self.slots[slot_idx];
+        const old_ram: u64 = if (old_slot.used) old_slot.ram_payload.len else 0;
+        const old_disk: u64 = if (old_slot.used and old_slot.on_disk) old_slot.disk_bytes else 0;
+
+        const layout = compute_file_layout(
+            @intCast(tokens.len),
+            @intCast(images.len),
+            self.local_state_bytes,
+            global_kv_bytes,
+        ) orelse {
+            self.abort_save(res);
             return 0;
         };
-        @memcpy(tok_copy, tokens);
 
-        self.access_seq += 1;
+        // Evict other RAM slots if needed and re-check budget after eviction.
+        var keep_ram: bool = res.keep_in_ram and (res.buf.len <= self.ram_budget_bytes);
+        if (keep_ram) {
+            const ram_cap: u64 = (self.ram_budget_bytes - res.buf.len) +| old_ram;
+            self.evict_ram_to_fit(ram_cap, slot_idx, pinned_idx);
+            const eff_ram: u64 = self.ram_used_bytes -| old_ram;
+            keep_ram = (eff_ram <= self.ram_budget_bytes - res.buf.len);
+        }
+
+        // Evict other disk slots if needed and re-check budget after eviction.
+        var can_disk: bool = self.disk_enabled and (layout.total_bytes <= self.disk_budget_bytes);
+        if (can_disk) {
+            const disk_cap: u64 = (self.disk_budget_bytes - layout.total_bytes) +| old_disk;
+            self.evict_disk_to_fit(disk_cap, slot_idx, pinned_idx);
+            const eff_disk: u64 = self.disk_used_bytes -| old_disk;
+            can_disk = (eff_disk <= self.disk_budget_bytes - layout.total_bytes);
+        }
+
+        if (!keep_ram and !can_disk) {
+            // Pinned slots blocked both RAM and disk eviction; preserve existing slot untouched.
+            self.abort_save(res);
+            return 0;
+        }
+
         const now_epoch: i64 = tiger.epoch_seconds();
+        const th: u64 = compute_tokens_hash(tokens, images);
+        const ph: u64 = compute_payload_hash(res.buf);
+        const meta: WriteMeta = .{
+            .token_count = @intCast(tokens.len),
+            .image_count = @intCast(images.len),
+            .use_mtp = use_mtp,
+            .is_system_prefix = is_system_prefix,
+            .local_state_bytes = self.local_state_bytes,
+            .global_kv_bytes = global_kv_bytes,
+            .tokens_hash = th,
+            .payload_hash = ph,
+            .last_used_epoch = now_epoch,
+        };
+
+        var wrote_disk: bool = false;
+        if (can_disk) {
+            wrote_disk = self.write_slot_to_disk(slot_idx, meta, tokens, images, res.buf);
+        }
+
+        if (!keep_ram and !wrote_disk) {
+            // Disk-only write failed; preserve existing victim slot completely intact.
+            self.abort_save(res);
+            return 0;
+        }
+
+        // Commit point: replace old slot occupant cleanly.
+        // If `wrote_disk` is true, `rename()` already atomically replaced the on-disk file, so do not unlink it.
+        if (old_slot.used) {
+            self.drop_slot(slot_idx, !wrote_disk);
+        }
+
+        @memcpy(res.tok_copy, tokens);
+        self.access_seq += 1;
         const sid: u64 = self.next_slot_id;
         self.next_slot_id += 1;
 
@@ -468,44 +656,29 @@ pub const PrefixStore = struct {
         slot.* = .{
             .used = true,
             .slot_id = sid,
-            .token_count = @intCast(tokens.len),
+            .token_count = meta.token_count,
             .use_mtp = use_mtp,
             .is_system_prefix = is_system_prefix,
-            .tokens_hash = compute_tokens_hash(tokens, images),
+            .tokens_hash = th,
+            .payload_hash = ph,
             .last_used_seq = self.access_seq,
             .last_used_epoch = now_epoch,
-            .tokens = tok_copy,
-            .image_count = @intCast(images.len),
+            .tokens = res.tok_copy,
+            .image_count = meta.image_count,
             .local_state_bytes = self.local_state_bytes,
             .global_kv_bytes = global_kv_bytes,
-            .ram_payload = if (keep_in_ram) buf else &.{},
-            .on_disk = false,
-            .disk_bytes = 0,
+            .ram_payload = if (keep_ram) res.buf else &.{},
+            .on_disk = wrote_disk,
+            .disk_bytes = if (wrote_disk) layout.total_bytes else 0,
         };
         for (images, 0..) |im, k| slot.images[k] = im;
-        if (keep_in_ram) {
-            self.ram_used_bytes += buf.len;
+        if (keep_ram) {
+            self.ram_used_bytes += res.buf.len;
+        } else if (res.buf.len > 0) {
+            tiger.free_host_slice(u8, res.buf);
         }
-
-        if (self.disk_enabled) {
-            const total_file_bytes: u64 = @sizeOf(FileHeader) + @as(u64, tokens.len) * @sizeOf(i32) + @as(u64, images.len) * @sizeOf(StoredImage) + buf.len;
-            if (total_file_bytes <= self.disk_budget_bytes) {
-                self.evict_disk_for(total_file_bytes, slot_idx, pinned_idx);
-                if (self.write_slot_to_disk(slot_idx, buf)) {
-                    slot.on_disk = true;
-                    slot.disk_bytes = total_file_bytes;
-                    self.disk_used_bytes += total_file_bytes;
-                }
-            }
-        }
-
-        if (!keep_in_ram) {
-            tiger.free_host_slice(u8, buf);
-            if (!slot.on_disk) {
-                // Neither RAM nor disk could keep it; clean up slot metadata.
-                self.drop_slot(slot_idx, false);
-                return 0;
-            }
+        if (wrote_disk) {
+            self.disk_used_bytes += layout.total_bytes;
         }
 
         self.saves += 1;
@@ -524,6 +697,7 @@ pub const PrefixStore = struct {
             if (remove_disk and self.disk_enabled) {
                 var pbuf: [600]u8 = undefined;
                 _ = tiger.unlink(self.format_slot_path(&pbuf, idx, false));
+                if (self.dir_fd >= 0) _ = tiger.fsync(self.dir_fd);
             }
             if (self.disk_used_bytes >= slot.disk_bytes) {
                 self.disk_used_bytes -= slot.disk_bytes;
@@ -549,15 +723,16 @@ pub const PrefixStore = struct {
         return victim;
     }
 
-    fn evict_ram_for(self: *PrefixStore, needed_bytes: usize, pinned_idx: ?usize) void {
-        while (self.ram_used_bytes + needed_bytes > self.ram_budget_bytes) {
+    fn evict_ram_to_fit(self: *PrefixStore, target_used_cap: u64, protect_a: ?usize, protect_b: ?usize) void {
+        while (self.ram_used_bytes > target_used_cap) {
             // Prefer evicting non-system RAM payloads first; prefer disk-backed ones so data isn't lost.
             var victim: ?usize = null;
             var best_tier: u8 = 255;
             var best_seq: u64 = std.math.maxInt(u64);
             for (self.slots, 0..) |slot, idx| {
                 if (!slot.used or slot.ram_payload.len == 0) continue;
-                if (pinned_idx != null and pinned_idx.? == idx) continue;
+                if (protect_a != null and protect_a.? == idx) continue;
+                if (protect_b != null and protect_b.? == idx) continue;
                 const tier: u8 = (@as(u8, @intFromBool(slot.is_system_prefix)) << 1) | @as(u8, @intFromBool(!slot.on_disk));
                 if (tier < best_tier or (tier == best_tier and slot.last_used_seq < best_seq)) {
                     best_tier = tier;
@@ -578,14 +753,16 @@ pub const PrefixStore = struct {
         }
     }
 
-    fn evict_disk_for(self: *PrefixStore, needed_bytes: u64, protect_a: usize, protect_b: ?usize) void {
-        while (self.disk_used_bytes + needed_bytes > self.disk_budget_bytes) {
+    fn evict_disk_to_fit(self: *PrefixStore, target_used_cap: u64, protect_a: ?usize, protect_b: ?usize) void {
+        var unlinked_any: bool = false;
+        while (self.disk_used_bytes > target_used_cap) {
             var victim: ?usize = null;
             var best_tier: u8 = 255;
             var best_seq: u64 = std.math.maxInt(u64);
             for (self.slots, 0..) |slot, idx| {
                 if (!slot.used or !slot.on_disk) continue;
-                if (idx == protect_a or (protect_b != null and protect_b.? == idx)) continue;
+                if (protect_a != null and protect_a.? == idx) continue;
+                if (protect_b != null and protect_b.? == idx) continue;
                 const tier: u8 = @intFromBool(slot.is_system_prefix);
                 if (tier < best_tier or (tier == best_tier and slot.last_used_seq < best_seq)) {
                     best_tier = tier;
@@ -596,6 +773,7 @@ pub const PrefixStore = struct {
             const v = victim orelse break;
             var pbuf: [600]u8 = undefined;
             _ = tiger.unlink(self.format_slot_path(&pbuf, v, false));
+            unlinked_any = true;
             if (self.disk_used_bytes >= self.slots[v].disk_bytes) {
                 self.disk_used_bytes -= self.slots[v].disk_bytes;
             } else {
@@ -607,46 +785,63 @@ pub const PrefixStore = struct {
                 self.drop_slot(v, false);
             }
         }
+        if (unlinked_any and self.dir_fd >= 0) {
+            _ = tiger.fsync(self.dir_fd);
+        }
     }
 
-    fn write_slot_to_disk(self: *const PrefixStore, idx: usize, payload: []const u8) bool {
-        const slot = &self.slots[idx];
+    fn write_slot_to_disk(
+        self: *const PrefixStore,
+        idx: usize,
+        meta: WriteMeta,
+        tokens: []const i32,
+        images: []const vision_mod.SessionImage,
+        payload: []const u8,
+    ) bool {
         var tmp_buf: [600]u8 = undefined;
         var dst_buf: [600]u8 = undefined;
         const tmp_path = self.format_slot_path(&tmp_buf, idx, true);
         const dst_path = self.format_slot_path(&dst_buf, idx, false);
 
-        const fd: i32 = tiger.open(tmp_path, tiger.O_WRONLY | tiger.O_CREAT | tiger.O_TRUNC, @as(u32, 0o644));
+        const fd: i32 = tiger.open(
+            tmp_path,
+            tiger.O_WRONLY | tiger.O_CREAT | tiger.O_TRUNC | tiger.O_CLOEXEC,
+            @as(u32, 0o600),
+        );
         if (fd < 0) return false;
 
         var hdr: FileHeader = .{
             .magic = magic_bytes,
             .version = format_version,
-            .flags = (if (slot.use_mtp) flag_use_mtp else 0) | (if (slot.is_system_prefix) flag_system_prefix else 0),
+            .flags = (if (meta.use_mtp) flag_use_mtp else 0) | (if (meta.is_system_prefix) flag_system_prefix else 0),
             .fingerprint = self.fingerprint,
-            .token_count = slot.token_count,
-            .image_count = slot.image_count,
-            .local_state_bytes = slot.local_state_bytes,
-            .global_kv_bytes = slot.global_kv_bytes,
-            .tokens_hash = slot.tokens_hash,
-            .last_used_epoch = slot.last_used_epoch,
+            .token_count = meta.token_count,
+            .image_count = meta.image_count,
+            .local_state_bytes = meta.local_state_bytes,
+            .global_kv_bytes = meta.global_kv_bytes,
+            .tokens_hash = meta.tokens_hash,
+            .last_used_epoch = meta.last_used_epoch,
+            .payload_hash = meta.payload_hash,
         };
 
         var ok: bool = tiger.write_fd_exact(fd, std.mem.asBytes(&hdr));
-        if (ok and slot.tokens.len > 0) {
-            const tok_bytes: [*]const u8 = @ptrCast(slot.tokens.ptr);
-            ok = tiger.write_fd_exact(fd, tok_bytes[0 .. slot.tokens.len * @sizeOf(i32)]);
+        if (ok and tokens.len > 0) {
+            const tok_bytes: [*]const u8 = @ptrCast(tokens.ptr);
+            ok = tiger.write_fd_exact(fd, tok_bytes[0 .. tokens.len * @sizeOf(i32)]);
         }
-        if (ok and slot.image_count > 0) {
+        if (ok and images.len > 0) {
             var stored_imgs: [vision_mod.images_per_request_max]StoredImage = undefined;
-            for (slot.images[0..slot.image_count], 0..) |im, k| {
+            for (images, 0..) |im, k| {
                 stored_imgs[k] = .{ .start = im.start, .tokens = im.tokens, .hash = im.hash };
             }
             const img_bytes: [*]const u8 = @ptrCast(&stored_imgs[0]);
-            ok = tiger.write_fd_exact(fd, img_bytes[0 .. @as(usize, slot.image_count) * @sizeOf(StoredImage)]);
+            ok = tiger.write_fd_exact(fd, img_bytes[0 .. images.len * @sizeOf(StoredImage)]);
         }
         if (ok and payload.len > 0) {
             ok = tiger.write_fd_exact(fd, payload);
+        }
+        if (ok) {
+            ok = (tiger.fsync(fd) == 0);
         }
         const closed: bool = (tiger.close(fd) == 0);
         if (!ok or !closed) {
@@ -657,6 +852,9 @@ pub const PrefixStore = struct {
             _ = tiger.unlink(tmp_path);
             return false;
         }
+        if (self.dir_fd >= 0) {
+            _ = tiger.fsync(self.dir_fd);
+        }
         return true;
     }
 
@@ -664,19 +862,75 @@ pub const PrefixStore = struct {
         const slot = &self.slots[idx];
         var path_buf: [600]u8 = undefined;
         const path = self.format_slot_path(&path_buf, idx, false);
-        const fd: i32 = tiger.open(path, tiger.O_RDONLY);
+        const fd: i32 = tiger.open(path, tiger.O_RDONLY | tiger.O_CLOEXEC);
         if (fd < 0) return false;
         defer _ = tiger.close(fd);
+
+        const size_i64: i64 = tiger.lseek(fd, 0, tiger.SEEK_END);
+        if (size_i64 <= @sizeOf(FileHeader) or tiger.lseek(fd, 0, tiger.SEEK_SET) != 0) return false;
+        const file_bytes: u64 = @intCast(size_i64);
 
         var hdr: FileHeader = undefined;
         if (!tiger.read_fd_exact(fd, std.mem.asBytes(&hdr))) return false;
         if (!std.mem.eql(u8, &hdr.magic, &magic_bytes) or hdr.version != format_version) return false;
+        if ((hdr.flags & ~flag_known_mask) != 0) return false;
+        if (((hdr.flags & flag_use_mtp) != 0) != slot.use_mtp) return false;
         if (hdr.fingerprint != self.fingerprint or hdr.token_count != slot.token_count or hdr.tokens_hash != slot.tokens_hash) return false;
+        if (hdr.image_count != slot.image_count or hdr.image_count > vision_mod.images_per_request_max) return false;
         if (hdr.local_state_bytes != slot.local_state_bytes or hdr.global_kv_bytes != slot.global_kv_bytes) return false;
+        if (hdr.payload_hash == 0 or hdr.payload_hash != slot.payload_hash) return false;
 
-        const payload_off: i64 = @intCast(@sizeOf(FileHeader) + @as(usize, hdr.token_count) * @sizeOf(i32) + @as(usize, hdr.image_count) * @sizeOf(StoredImage));
+        const expected_payload_len: usize = std.math.add(usize, slot.local_state_bytes, slot.global_kv_bytes) catch return false;
+        if (dst.len != expected_payload_len) return false;
+
+        const layout = compute_file_layout(hdr.token_count, hdr.image_count, hdr.local_state_bytes, hdr.global_kv_bytes) orelse return false;
+        if (file_bytes != layout.total_bytes or layout.payload_offset > std.math.maxInt(i64)) return false;
+
+        const payload_off: i64 = @intCast(layout.payload_offset);
         if (tiger.lseek(fd, payload_off, tiger.SEEK_SET) != payload_off) return false;
-        return tiger.read_fd_exact(fd, dst);
+        if (!tiger.read_fd_exact(fd, dst)) return false;
+
+        if (compute_payload_hash(dst) != hdr.payload_hash) {
+            tiger.print_stderr("[cache] PrefixStore payload checksum mismatch on slot {d}; discarding corrupt entry\n", .{idx});
+            return false;
+        }
+        return true;
+    }
+
+    fn cleanup_stale_tmp_files(self: *const PrefixStore) void {
+        const dir_z: [*:0]const u8 = @ptrCast(self.dir_path[0 .. self.dir_len + 1].ptr);
+        const dfd: i32 = tiger.open(dir_z, tiger.O_RDONLY | tiger.O_DIRECTORY | tiger.O_CLOEXEC);
+        if (dfd < 0) return;
+        defer _ = tiger.close(dfd);
+
+        var dent_buf: [4096]u8 align(@alignOf(std.os.linux.dirent64)) = undefined;
+        var path_buf: [640]u8 = undefined;
+        var unlinked: bool = false;
+        var iter: u32 = 0;
+        while (iter < 1024) : (iter += 1) {
+            const rc = std.os.linux.getdents64(dfd, &dent_buf, dent_buf.len);
+            const n_signed: isize = @bitCast(rc);
+            if (n_signed <= 0) break;
+            const n: usize = @intCast(n_signed);
+            var off: usize = 0;
+            while (off + @offsetOf(std.os.linux.dirent64, "name") < n) {
+                const ent: *const std.os.linux.dirent64 = @ptrCast(@alignCast(&dent_buf[off]));
+                if (ent.reclen == 0 or off + ent.reclen > n) break;
+                const name_ptr: [*:0]const u8 = @ptrCast(&ent.name);
+                const name = std.mem.span(name_ptr);
+                if (std.mem.startsWith(u8, name, "slot_") and std.mem.endsWith(u8, name, ".tmp")) {
+                    if (std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/{s}", .{ self.dir_slice(), name })) |p| {
+                        path_buf[p.len] = 0;
+                        _ = tiger.unlink(@ptrCast(path_buf[0 .. p.len + 1].ptr));
+                        unlinked = true;
+                    } else |_| {}
+                }
+                off += ent.reclen;
+            }
+        }
+        if (unlinked and self.dir_fd >= 0) {
+            _ = tiger.fsync(self.dir_fd);
+        }
     }
 
     fn scan_disk_slots(
@@ -684,16 +938,18 @@ pub const PrefixStore = struct {
         expected_global_kv_fn: *const fn (*const anyopaque, u32) usize,
         expected_ctx: *const anyopaque,
     ) usize {
-        var loaded: usize = 0;
+        // Exclusive flock is held: safe to clean up any leftover .tmp files from crashed processes.
+        self.cleanup_stale_tmp_files();
+
+        const now_epoch: i64 = tiger.epoch_seconds();
+        var loaded_indices: [max_slots]usize = undefined;
+        var loaded_count: usize = 0;
+
         var idx: usize = 0;
         while (idx < max_slots) : (idx += 1) {
-            // Remove any leftover temp file from an interrupted write.
-            var tmp_buf: [600]u8 = undefined;
-            _ = tiger.unlink(self.format_slot_path(&tmp_buf, idx, true));
-
             var path_buf: [600]u8 = undefined;
             const path = self.format_slot_path(&path_buf, idx, false);
-            const fd: i32 = tiger.open(path, tiger.O_RDONLY);
+            const fd: i32 = tiger.open(path, tiger.O_RDONLY | tiger.O_CLOEXEC);
             if (fd < 0) continue;
 
             const size_i64: i64 = tiger.lseek(fd, 0, tiger.SEEK_END);
@@ -709,21 +965,28 @@ pub const PrefixStore = struct {
                 continue;
             }
 
+            // Validate all untrusted header fields BEFORE computing file layout or calling callbacks.
             const valid_hdr: bool = std.mem.eql(u8, &hdr.magic, &magic_bytes) and
                 hdr.version == format_version and
+                (hdr.flags & ~flag_known_mask) == 0 and
                 hdr.fingerprint == self.fingerprint and
                 hdr.token_count > 0 and
                 hdr.token_count <= self.context_tokens_max and
                 hdr.image_count <= vision_mod.images_per_request_max and
                 hdr.local_state_bytes == self.local_state_bytes and
+                hdr.payload_hash != 0 and
                 hdr.global_kv_bytes == expected_global_kv_fn(expected_ctx, hdr.token_count);
 
-            const expected_file_bytes: u64 = @sizeOf(FileHeader) +
-                @as(u64, hdr.token_count) * @sizeOf(i32) +
-                @as(u64, hdr.image_count) * @sizeOf(StoredImage) +
-                hdr.local_state_bytes + hdr.global_kv_bytes;
+            if (!valid_hdr) {
+                _ = tiger.close(fd);
+                continue;
+            }
 
-            if (!valid_hdr or file_bytes != expected_file_bytes) {
+            const layout = compute_file_layout(hdr.token_count, hdr.image_count, hdr.local_state_bytes, hdr.global_kv_bytes) orelse {
+                _ = tiger.close(fd);
+                continue;
+            };
+            if (file_bytes != layout.total_bytes) {
                 _ = tiger.close(fd);
                 continue;
             }
@@ -742,6 +1005,11 @@ pub const PrefixStore = struct {
                 ok = tiger.read_fd_exact(fd, img_bytes[0 .. @as(usize, hdr.image_count) * @sizeOf(StoredImage)]);
                 if (ok) {
                     for (raw_imgs[0..hdr.image_count], 0..) |ri, k| {
+                        const img_end: u64 = @as(u64, ri.start) + @as(u64, ri.tokens);
+                        if (ri.tokens == 0 or img_end > hdr.token_count) {
+                            ok = false;
+                            break;
+                        }
                         imgs[k] = .{ .start = ri.start, .tokens = ri.tokens, .hash = ri.hash };
                     }
                 }
@@ -753,10 +1021,16 @@ pub const PrefixStore = struct {
                 continue;
             }
 
+            // Clamp disk timestamps to [0, now_epoch] so corrupted/future clocks cannot poison LRU ordering.
+            const clamped_epoch: i64 = if (hdr.last_used_epoch < 0)
+                0
+            else if (hdr.last_used_epoch > now_epoch)
+                now_epoch
+            else
+                hdr.last_used_epoch;
+
             const sid: u64 = self.next_slot_id;
             self.next_slot_id += 1;
-            const epoch_seq: u64 = if (hdr.last_used_epoch > 0) @intCast(hdr.last_used_epoch) else 1;
-            if (epoch_seq > self.access_seq) self.access_seq = epoch_seq;
 
             const slot = &self.slots[idx];
             slot.* = .{
@@ -766,8 +1040,9 @@ pub const PrefixStore = struct {
                 .use_mtp = (hdr.flags & flag_use_mtp) != 0,
                 .is_system_prefix = (hdr.flags & flag_system_prefix) != 0,
                 .tokens_hash = hdr.tokens_hash,
-                .last_used_seq = epoch_seq,
-                .last_used_epoch = hdr.last_used_epoch,
+                .payload_hash = hdr.payload_hash,
+                .last_used_seq = 0,
+                .last_used_epoch = clamped_epoch,
                 .tokens = tok_buf,
                 .image_count = hdr.image_count,
                 .local_state_bytes = @intCast(hdr.local_state_bytes),
@@ -778,11 +1053,60 @@ pub const PrefixStore = struct {
             };
             for (imgs[0..hdr.image_count], 0..) |im, k| slot.images[k] = im;
             self.disk_used_bytes += file_bytes;
-            loaded += 1;
+            loaded_indices[loaded_count] = idx;
+            loaded_count += 1;
         }
-        return loaded;
+
+        // Normalize LRU sequence numbers to 1..loaded_count ordered by clamped last_used_epoch (ties by slot idx).
+        var i: usize = 1;
+        while (i < loaded_count) : (i += 1) {
+            const key = loaded_indices[i];
+            const key_epoch = self.slots[key].last_used_epoch;
+            var j: usize = i;
+            while (j > 0) : (j -= 1) {
+                const prev = loaded_indices[j - 1];
+                const prev_epoch = self.slots[prev].last_used_epoch;
+                if (prev_epoch < key_epoch or (prev_epoch == key_epoch and prev < key)) break;
+                loaded_indices[j] = prev;
+            }
+            loaded_indices[j] = key;
+        }
+        for (loaded_indices[0..loaded_count], 0..) |sidx, rank| {
+            self.slots[sidx].last_used_seq = @as(u64, rank) + 1;
+        }
+        self.access_seq = loaded_count;
+
+        // Enforce disk_budget_bytes across scanned slots (e.g., if budget was reduced between runs).
+        if (self.disk_used_bytes > self.disk_budget_bytes) {
+            self.evict_disk_to_fit(self.disk_budget_bytes, null, null);
+        }
+
+        var active: usize = 0;
+        for (self.slots) |slot| {
+            if (slot.used) active += 1;
+        }
+        return active;
+    }
+
+    fn alloc_payload_bytes(self: *const PrefixStore, count: usize) ?[]u8 {
+        if (self.test_oom_mode == 1) return null;
+        return alloc_raw_bytes(count);
+    }
+
+    fn alloc_token_slice(self: *const PrefixStore, count: usize) ?[]i32 {
+        if (self.test_oom_mode == 2) return null;
+        return alloc_raw_tokens(count);
     }
 };
+
+fn acquire_flock_nonblocking(fd: i32) bool {
+    var iter: u32 = 0;
+    while (iter < 64) : (iter += 1) {
+        if (tiger.flock(fd, tiger.LOCK_EX | tiger.LOCK_NB) == 0) return true;
+        if (tiger.get_errno() != tiger.EINTR) return false;
+    }
+    return false;
+}
 
 fn alloc_raw_bytes(count: usize) ?[]u8 {
     if (count == 0) return &.{};
@@ -794,10 +1118,18 @@ fn alloc_raw_bytes(count: usize) ?[]u8 {
 
 fn alloc_raw_tokens(count: usize) ?[]i32 {
     if (count == 0) return &.{};
-    const raw: ?*anyopaque = tiger.malloc(count * @sizeOf(i32));
+    const bytes = std.math.mul(usize, count, @sizeOf(i32)) catch return null;
+    const raw: ?*anyopaque = tiger.malloc(bytes);
     const ptr = raw orelse return null;
     const typed: [*]i32 = @ptrCast(@alignCast(ptr));
     return typed[0..count];
+}
+
+fn is_directory_z(path_z: [*:0]const u8) bool {
+    const fd = tiger.open(path_z, tiger.O_RDONLY | tiger.O_DIRECTORY | tiger.O_CLOEXEC);
+    if (fd < 0) return false;
+    _ = tiger.close(fd);
+    return true;
 }
 
 fn ensure_dir_recursive(path: []const u8) bool {
@@ -810,12 +1142,18 @@ fn ensure_dir_recursive(path: []const u8) bool {
     while (i < path.len) : (i += 1) {
         if (buf[i] == '/') {
             buf[i] = 0;
-            const rc = tiger.mkdir(@ptrCast(buf[0 .. i + 1].ptr), 0o755);
-            if (rc != 0 and tiger.get_errno() != tiger.EEXIST) return false;
+            const part_z: [*:0]const u8 = @ptrCast(buf[0 .. i + 1].ptr);
+            const rc = tiger.mkdir(part_z, 0o700);
+            if (rc != 0) {
+                if (tiger.get_errno() != tiger.EEXIST or !is_directory_z(part_z)) return false;
+            }
             buf[i] = '/';
         }
     }
-    const rc = tiger.mkdir(@ptrCast(buf[0 .. path.len + 1].ptr), 0o755);
-    if (rc != 0 and tiger.get_errno() != tiger.EEXIST) return false;
+    const full_z: [*:0]const u8 = @ptrCast(buf[0 .. path.len + 1].ptr);
+    const rc = tiger.mkdir(full_z, 0o700);
+    if (rc != 0) {
+        if (tiger.get_errno() != tiger.EEXIST or !is_directory_z(full_z)) return false;
+    }
     return true;
 }
