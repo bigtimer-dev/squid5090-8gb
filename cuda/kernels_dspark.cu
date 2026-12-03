@@ -77,7 +77,7 @@ __global__ void dspark_store_ctx_kv_kernel(
     int h = blockIdx.y; // 0..7
     int tid = threadIdx.x; // 0..127 (full head_dim!)
     int pos = (*d_pos) + b;
-    int slot = (ring_sink > 0 && cap > ring_sink && pos >= ring_sink)
+    int slot = (ring_sink > 0 && cap > ring_sink + MTP_BLOCK_SIZE && pos >= ring_sink)
         ? (ring_sink + ((pos - ring_sink) % (cap - ring_sink)))
         : (pos % cap);
 
@@ -260,7 +260,8 @@ dspark_global_attn_bulk_splitk_kernel(
         run_tc_bulk_splitk<KV_FMT, 24, QKV_STRIDE, 128, true>(
             qkv, ck, cv, cks, cvs, cap, blockIdx.x, split, t_start, t_end, split_buf, ring_sink, ring_start);
     } else {
-        int first = (p > cap) ? (p - cap) : 0;
+        int window = (cap > MTP_BLOCK_SIZE) ? (cap - MTP_BLOCK_SIZE) : cap;
+        int first = (p > window) ? (p - window) : 0;
         int total_len = p - first;
         int chunk = (total_len + KV_SPLIT_K - 1) / KV_SPLIT_K;
         int t_start = first + split * chunk;
